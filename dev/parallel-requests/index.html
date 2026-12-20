@@ -1061,6 +1061,27 @@
   
   
     <li class="md-nav__item">
+      <a href="../portable-execution/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Check a model description on a device
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../adding-a-model/" class="md-nav__link">
         
   
@@ -1087,6 +1108,27 @@
   
   <span class="md-ellipsis">
     The shadow reader
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocr-gateway/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    On-Demand OCR REST Gateway
   </span>
   
 
@@ -1239,6 +1281,216 @@
   
   <span class="md-ellipsis">
     Flint
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hy4-flash/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Hy4-flash
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../inkling-2-mini/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Inkling-2-Mini
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../minicpm5-15b-a2.5b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    MiniCPM5-15B-A2.5B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../qwen4-35b-a3b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Qwen4-35B-A3B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../nemochonk-nano-95b-a7b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    NemoChonk-Nano-95B-A7B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../muse-glimmer-1.5-30b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Muse-Glimmer-1.5-30B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../paddleocr-vl-1.8/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    PaddleOCR-VL-1.8 in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lightonocr-3-1b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LightOnOCR-3-1B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lightonocr-3-4b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LightOnOCR-3-4B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocria-1/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    OCRia-1 in TandemEngine
   </span>
   
 
@@ -1934,7 +2186,7 @@
 <p>A hand-back that frees nothing during a wait prints its line once, then a count once a minute, and the count again when the wait ends (<code>--verbose</code> only). Before, every one-second retry printed eight lines.</p>
 <p>Measured on one DGX Spark (2026-11-10, Flash-Next 3.05, 8 lanes, a synthetic chat of about 203,000 tokens through the chat endpoint, then short turns): every request line of the build had <code>ws_rows</code> equal to <code>fwd</code>. Follow-ups forwarded 931 to 1,059 rows, a regenerate 7,281 and an edit 2,737. No turn waited in that run, so a wait at the new price is not measured yet. Known gap (SRV-805, open): a cold read took more host memory than its reserve, 0.37 GiB more for a 3,412-row prompt and 0.44 GiB for a 203,415-row one. The cause is not known.</p>
 <h2 id="how-a-round-runs">How a round runs<a class="headerlink" href="#how-a-round-runs" title="Permanent link">&para;</a></h2>
-<p>One thread runs every decoding lane's round (<code>QSE_ROUND_RUNNER=1</code>, SPD-201): the lanes' proposals, one packed draft, one joint verify pass, the walks and the tails (commits, penalties, stop strings, the stream). <code>/health</code> <code>parallel.round_runner</code> has its host and GPU milliseconds by phase. A lane of a family without a draft head joins the pass with its plain step as a one-row block (ENG-241). The 27B's joint pass runs from CUDA graphs once a pass shape has come <code>QWEN38_JOINT_GRAPHS_AFTER</code> times; a graphed pass gives each lane's logits, state and KV bit for bit what the eager pass gives (<code>tools/joint_graph_check.py</code>).</p>
+<p>One thread runs every decoding lane's round (<code>QSE_ROUND_RUNNER=1</code>, SPD-201): the lanes' proposals, one packed draft, one joint verify pass, the walks and the tails (commits, penalties, stop strings, the stream). <code>/health</code> <code>parallel.round_runner</code> has its host and GPU milliseconds by phase; its <code>taken_back</code> counts the tasks whose client left while the runner waited for the GPU turn, ended before their round (SRV-885). A lane of a family without a draft head joins the pass with its plain step as a one-row block (ENG-241). The 27B's joint pass runs from CUDA graphs once a pass shape has come <code>QWEN38_JOINT_GRAPHS_AFTER</code> times; a graphed pass gives each lane's logits, state and KV bit for bit what the eager pass gives (<code>tools/joint_graph_check.py</code>).</p>
 <table>
 <thead>
 <tr>
