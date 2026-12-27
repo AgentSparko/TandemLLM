@@ -57,7 +57,11 @@ set -euo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------------------------
 
-# The engine release. v0.25.0 adds NVIDIA's Nemotron-Labs-Cascade-3-30B-A3B (52-layer hybrid
+# The engine release. v0.26.0 adds Tencent's Hy4.1-flash (~220B total / ~11B active MoE with four
+# 64B-parameter SSD Engram tables using target="stored", 27-layer SigLIP2 vision tower, two-mode
+# reasoning template, and an embedded 5-layer DFly2.1 block-8 drafter with fuse012,
+# sample_from_anchor, rank-128 logit_correction, and Q=7 split-K CUDA Flash-MLA) via one standalone
+# public EXL3 3.56 bpw pack (hy41-3.56, 8x 262k paged KV lanes, zero separate drafter download); v0.25.0 adds NVIDIA's Nemotron-Labs-Cascade-3-30B-A3B (52-layer hybrid
 # Mamba-2 + NoPE GQA + 128-expert non-gated ReLU^2 MoE, 31.6B total / 3.5B active, 8x 1M-token paged
 # KV slots, native <think> reasoning, lossless xml_exact tool calling) with two standalone EXL3-SC
 # packs (flagship 6.06 bpw K6mix-H8 and compact 4.04 bpw K4mix-H6) plus SM121a EXL3/Mamba-2/NoPE/FP8
@@ -145,7 +149,7 @@ set -euo pipefail
 # engines. The raw path (X-Tandem: raw) decodes as in v0.3.0; v0.2.0-staircut is the StairCut paper's
 # version (merge c111fa7).
 # Any tag, branch or commit of the repository works here (TANDEM_REF=main for the newest code).
-TANDEM_REF="${TANDEM_REF:-v0.25.0}"
+TANDEM_REF="${TANDEM_REF:-v0.26.0}"
 TANDEM_REPO="${TANDEM_REPO:-https://github.com/TandemLLM/TandemEngine.git}"
 
 # The weights. The base checkpoint gives every tensor the NVFP4 overlays do not replace

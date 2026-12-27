@@ -96,7 +96,7 @@ def load(path: str, device="cuda", dtype=torch.bfloat16, log=print, table_policy
             return pack.read(base + ".weight").to(device, dtype).contiguous()
         if base.endswith("kv_b_proj"):
             blk = pack.exl3(base, device)
-            if on_gpu and base.startswith("layers."):
+            if on_gpu and base.startswith(("layers.", "dfly_layers.")):
                 W[base + ".packed"] = blk               # the row path reads the value half packed (native.vdense)
             w = blk.dequant()
             return w[:N].to(dtype).contiguous() if N is not None else w.to(dtype)
@@ -105,11 +105,12 @@ def load(path: str, device="cuda", dtype=torch.bfloat16, log=print, table_policy
             cuts[id(w)] = N
         return w
     for base, N, _ in projections(c, experts=False, dfly_mlp=0 if skip_dfly else pack.dfly_mlp):
-        W[base + ".weight"] = proj(base, N, out_fp32=base == "lm_head")
+        W[base + ".weight"] = proj(base, N, out_fp32=base in ("lm_head", "dfly_layers.logit_correction.out_proj"))
     for name, _ in plain_names(c, dfly=False if skip_dfly else pack.has_dfly):
         t = pack.read(name)
         if t.is_floating_point() and not (name.endswith(STORED) and dtype == torch.bfloat16):
-            t = t.to(torch.float32 if name.endswith(FP32) and not name.startswith("dfly_layers.") else dtype)
+            keep_fp32 = (name.endswith(FP32) and not name.startswith("dfly_layers.")) or name.endswith("logit_correction.slot_scale")
+            t = t.to(torch.float32 if keep_fp32 else dtype)
         W[name] = t.to(device).contiguous()
     timing["dense_s"] = round(time.time() - t1, 2)
     t1 = time.time()
@@ -133,6 +134,11 @@ def load(path: str, device="cuda", dtype=torch.bfloat16, log=print, table_policy
     tables = {}
     for li, lid in c.engram_layers.items():
         t = EngramTable(table_file(pack.path, li), li)
+        if bool(c.engram_fp8_embedding) != bool(t.fp8_done):
+            raise ValueError(
+                f"{t.path}: table target={t.meta.get('target')!r} (fp8_done={t.fp8_done}) "
+                f"does not match checkpoint engram_fp8_embedding={c.engram_fp8_embedding!r}"
+            )
         t.check(EngramHash.from_config(c, lid, W[f"layers.{li}.engram_layer.lookup_table"]))
         t.set_policy(table_policy, max(table_cache_bytes // max(len(c.engram_layers), 1), 1 << 20))
         tables[li] = t

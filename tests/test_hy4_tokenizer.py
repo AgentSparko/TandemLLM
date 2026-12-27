@@ -455,6 +455,25 @@ def test_the_turn_marks_reach_the_servers_lookup():
     return f"the pack's marks {marks}; the first user turn at row {i}"
 
 
+def test_two_mode_template_maps_max_to_high():
+    """Hy4.1-flash's chat_template.jinja validates reasoning_effort in ['no_think', 'high'] only.
+    Hy4Tokenizer detects the template's allowed modes and maps 'max' -> 'high' instead of raising."""
+    s2 = _Stand()
+    s2.chat_template = "{%- elif reasoning_effort not in ['no_think', 'high'] %}{{- raise_exception('bad') }}{%- endif %}"
+    tok2 = Hy4Tokenizer(s2)
+    assert tok2._modes == ("no_think", "high")
+    assert tok2.apply_chat_template([], reasoning_effort="max") == {"reasoning_effort": "high"}
+    assert tok2.apply_chat_template([], reasoning_effort="high") == {"reasoning_effort": "high"}
+    assert tok2.apply_chat_template([], reasoning_effort="no_think") == {"reasoning_effort": "no_think"}
+    assert tok2.apply_chat_template([], enable_thinking=False, reasoning_effort="max") == {"reasoning_effort": "no_think"}
+
+    s3 = _Stand()
+    s3.chat_template = "{%- elif reasoning_effort not in ['max', 'high', 'no_think'] %}{%- endif %}"
+    tok3 = Hy4Tokenizer(s3)
+    assert tok3.apply_chat_template([], reasoning_effort="max") == {"reasoning_effort": "max"}
+    return "2-mode Hy4.1 template maps max->high; 3-mode Hy4 template keeps max"
+
+
 if __name__ == "__main__":
     fails = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

@@ -259,6 +259,50 @@ def test_the_server_loads_the_pack_and_completes():
     return f"loaded through _load on the CPU, self-check {info['self_check']['rows']} rows equal, 12 tokens twice ({eng.stats})"
 
 
+def test_stored_engram_table_and_hy41_pack_schema():
+    """Hy4.1-flash: EngramTable accepts target='stored' (fp8_done=False), rejects unknown targets,
+    and pack.projections/plain_names enumerate DFly2.1 fuse012 + logit_correction tensors."""
+    from engine.models.hy4_flash.config import config_from_dict
+    from engine.models.hy4_flash.pack import plain_names, projections
+    from tests.hy4_tiny import TINY
+    from tests.test_hy4_dfly import TOP_V41
+
+    g = torch.Generator().manual_seed(11)
+    K, dim, sizes = 5, 96, [13, 17]
+    rows = sum(sizes)
+    packed = torch.randint(-32768, 32767, (rows, 1 + dim * K // 16), generator=g, dtype=torch.int16)
+    bias = torch.zeros(len(sizes), dim, dtype=torch.float16)
+    offsets = torch.tensor([0, sizes[0]], dtype=torch.int64)
+    with tempfile.TemporaryDirectory() as d:
+        path, p = os.path.join(d, "engram.layers.1.safetensors"), PREFIX.format(1)
+        tensors = {p + "head_bias": bias, p + "head_offsets": offsets, p + "head_vocab_sizes": torch.tensor(sizes),
+                   p + "layer_multipliers": torch.tensor([3, 5, 7]), p + "trellis": packed}
+        _write_safetensors(path, tensors, {"format": "exl3_ngram_trellis", "version": "1", "K": str(K),
+                                           "codebook": "mul1", "row_dim": str(dim), "rows": str(rows),
+                                           "target": "stored", "layer_id": "2"})
+        t = EngramTable(path, 1)
+        assert t.fp8_done is False and t.rows == rows and t.K == K
+        assert t.gather(torch.tensor([0, rows - 1]), dtype=torch.float32).shape == (2, dim)
+        bad_path = os.path.join(d, "engram.layers.2.safetensors")
+        _write_safetensors(bad_path, {k.replace("layers.1.", "layers.2."): v for k, v in tensors.items()},
+                           {"format": "exl3_ngram_trellis", "version": "1", "K": str(K), "codebook": "mul1",
+                            "row_dim": str(dim), "rows": str(rows), "target": "bogus", "layer_id": "3"})
+        try:
+            EngramTable(bad_path, 2)
+            raise AssertionError("bogus Engram target was accepted")
+        except ValueError:
+            pass
+
+    cfg = config_from_dict({**TOP_V41, "text_config": dict(TINY, model_type="hy_v4_flash", engram_fp8_embedding=False)}, "tiny41")
+    pnames = {b for b, _, _ in projections(cfg, experts=False, dfly_mlp=48)}
+    assert "dfly_layers.logit_correction.out_proj" in pnames and "dfly_layers.hidden_correction.gate_proj" not in pnames
+    plains = {n: s for n, s in plain_names(cfg, dfly=True)}
+    assert "dfly_layers.mtp_fusion.gate1" in plains and "dfly_layers.mtp_fusion.gate2" in plains
+    assert plains["dfly_layers.logit_correction.slot_scale"] == (5,)
+    assert "dfly_layers.hidden_correction.hidden_norm.weight" not in plains
+    return "target='stored' -> fp8_done=False; Hy4.1-flash DFly2.1 pack tensors validated"
+
+
 if __name__ == "__main__":
     fails = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

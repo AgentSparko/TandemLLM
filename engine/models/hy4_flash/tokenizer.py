@@ -28,6 +28,8 @@ Everything else is the wrapped tokenizer's.
 
 from __future__ import annotations
 
+import re
+
 SUFFIX = ":opensource"
 #: plain tag -> the model's token text
 TAGS = {f"<{slash}{name}>": f"<{slash}{name}{SUFFIX}>" for name in ("think", "tool_call", "arg_key", "arg_value") for slash in ("", "/")}
@@ -61,18 +63,32 @@ def real(text: str) -> str:
     return text
 
 
-def effort_of(kwargs: dict) -> str:
+def _template_modes(tok) -> tuple[str, ...]:
+    """Extract the template's accepted `reasoning_effort` values when the template validates a fixed list
+    (e.g. Hy4-flash: `max`/`high`/`no_think`; Hy4.1-flash: `no_think`/`high`)."""
+    tpl = getattr(tok, "chat_template", None)
+    if isinstance(tpl, str):
+        m = re.search(r"reasoning_effort\s+not\s+in\s*\[([^\]]+)\]", tpl)
+        if m:
+            found = tuple(re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)))
+            if found:
+                return found
+    return MODES
+
+
+def effort_of(kwargs: dict, modes: tuple[str, ...] = MODES) -> str:
     """The template's `reasoning_effort` for a request's template arguments: `no_think` with thinking off, the mode
     the server handed when it is one of the template's, else `high`."""
     if kwargs.get("enable_thinking") is False:
         return "no_think"
     word = kwargs.get("reasoning_effort")
-    return word if word in MODES else "high"
+    return word if word in modes else "high"
 
 
 class Hy4Tokenizer:
     def __init__(self, tok):
         self._tok = tok
+        self._modes = _template_modes(tok)
         missing = [r for r in list(TAGS.values()) + list(WRAPPERS) if not isinstance(tok.convert_tokens_to_ids(r), int)
                    or tok.convert_tokens_to_ids(r) in (None, getattr(tok, "unk_token_id", None))]
         if missing:
@@ -113,7 +129,7 @@ class Hy4Tokenizer:
 
     def apply_chat_template(self, messages, *args, **kw):
         kw = dict(kw)
-        kw["reasoning_effort"] = effort_of(kw)
+        kw["reasoning_effort"] = effort_of(kw, self._modes)
         kw.pop("enable_thinking", None)
         return self._tok.apply_chat_template(messages, *args, **kw)
 

@@ -70,16 +70,27 @@ FIXED = {
 # the top level of a vision-language config: what this reader takes, and what the tower's reader owns
 TOP_KNOWN = {
     "text_config", "model_type", "architectures", "image_token_id", "video_token_id", "eos_token_id",
-    "speculative_config", "dfly_mtp_fusion", "dfly_target_index_topk", "dfly_context_local_window",
-    "dfly_enable_hidden_correction", "dfly_num_hidden_layers", "dfly_mask_token_id",
-    "dfly_target_index_layer", "dfly_target_kv_layers", "dfly_intermediate_size",
+    "speculative_config", "dfly_mtp_fusion", "dfly_use_mtp_fuse012", "dfly_target_index_topk",
+    "dfly_context_local_window", "dfly_enable_hidden_correction", "dfly_hidden_correction_intermediate_size",
+    "dfly_enable_logit_correction", "dfly_logit_correction_intermediate_size", "dfly_logit_correction_rank",
+    "dfly_logit_correction_num_slots", "dfly_block_size", "dfly_sample_from_anchor", "dfly_num_hidden_layers",
+    "dfly_mask_token_id", "dfly_target_index_layer", "dfly_target_kv_layers", "dfly_intermediate_size",
+    "dfly_mlp_type", "dfly_rms_norm_eps", "dfly_attn_causal", "dfly_attn_post_proj_norm",
+    "dfly_enable_ihc", "dfly_has_own_lm_head",
 }
 TOP_IGNORED = {
     "dtype", "torch_dtype", "transformers_version", "processor_class", "vision_config", "spatial_merge_size",
     "image_start_token_id", "image_end_token_id", "image_newline_token_id", "vision_start_token_id",
     "video_start_token_id", "video_end_token_id", "tie_word_embeddings", "quantization_config",
+    "dfly_enable_confidence_head", "dfly_confidence_head_with_lc", "dfly_enable_lm_head_fp32",
 }
-TOP_FIXED = {"dfly_mtp_fusion": "slot0", "dfly_context_local_window": None, "dfly_enable_hidden_correction": True}
+TOP_FIXED = {
+    "dfly_context_local_window": None,
+    "dfly_attn_causal": True,
+    "dfly_attn_post_proj_norm": True,
+    "dfly_enable_ihc": False,
+    "dfly_has_own_lm_head": False,
+}
 
 
 def is_hy4_flash(raw: dict) -> bool:
@@ -127,6 +138,14 @@ class DFlyConfig:
     attentive_block_mode: str = "gated"
     attentive_block_kv_in: str = "hidden_embed"
     hidden_correction_intermediate_size: int = 0
+    mtp_fusion: str = "slot0"           # "slot0" | "fuse012"
+    sample_from_anchor: bool = False
+    enable_hidden_correction: bool = True
+    enable_logit_correction: bool = False
+    logit_correction_intermediate_size: int = 0
+    logit_correction_rank: int = 0
+    logit_correction_num_slots: int = 0
+    rms_norm_eps: float | None = None
     prefix: str = "dfly_layers."
     norm_name: str = "final_norm.weight"
     path: str = ""
@@ -298,6 +317,23 @@ def config_from_dict(raw: dict, path: str = "", gen: dict | None = None) -> Hy4F
     if top.get("dfly_num_hidden_layers") and all(k in top for k in ("dfly_mask_token_id", "dfly_target_index_layer", "dfly_target_kv_layers")):
         nd = int(top["dfly_num_hidden_layers"])
         spec = top.get("speculative_config") or {}
+        mtp_fusion = str(top.get("dfly_mtp_fusion", "slot0"))
+        if top.get("dfly_use_mtp_fuse012") is not None and bool(top["dfly_use_mtp_fuse012"]) != (mtp_fusion == "fuse012"):
+            raise ValueError(
+                f"Hy4-flash config dfly_use_mtp_fuse012={top['dfly_use_mtp_fuse012']!r} conflicts with "
+                f"dfly_mtp_fusion={mtp_fusion!r}"
+            )
+        enable_hc = bool(top.get("dfly_enable_hidden_correction", True))
+        enable_lc = bool(top.get("dfly_enable_logit_correction", False))
+        lc_slots = int(top.get("dfly_logit_correction_num_slots") or 0)
+        if "num_speculative_tokens" in spec:
+            draft_tokens = int(spec["num_speculative_tokens"])
+        elif enable_lc and lc_slots > 0:
+            draft_tokens = lc_slots
+        elif top.get("dfly_block_size") is not None:
+            draft_tokens = int(top["dfly_block_size"]) - 1
+        else:
+            draft_tokens = 5
 
         def per_layer(v):
             return [int(v)] * nd if isinstance(v, int) else [int(x) for x in v]
@@ -306,8 +342,18 @@ def config_from_dict(raw: dict, path: str = "", gen: dict | None = None) -> Hy4F
             index_layers=per_layer(top["dfly_target_index_layer"]),
             kv_layers=per_layer(top["dfly_target_kv_layers"]),
             index_topk=int(top.get("dfly_target_index_topk", t.get("index_topk", 2048))),
-            draft_tokens=int(spec.get("num_speculative_tokens", 5)),
+            draft_tokens=draft_tokens,
             intermediate_size=top.get("dfly_intermediate_size"),
+            mlp_type=str(top.get("dfly_mlp_type", "dense")),
+            hidden_correction_intermediate_size=int(top.get("dfly_hidden_correction_intermediate_size") or 0),
+            mtp_fusion=mtp_fusion,
+            sample_from_anchor=bool(top.get("dfly_sample_from_anchor", False)),
+            enable_hidden_correction=enable_hc,
+            enable_logit_correction=enable_lc,
+            logit_correction_intermediate_size=int(top.get("dfly_logit_correction_intermediate_size") or 0),
+            logit_correction_rank=int(top.get("dfly_logit_correction_rank") or 0),
+            logit_correction_num_slots=lc_slots,
+            rms_norm_eps=float(top["dfly_rms_norm_eps"]) if top.get("dfly_rms_norm_eps") is not None else None,
         )
 
     cfg = Hy4FlashConfig(
@@ -426,6 +472,20 @@ def validate_dfly(d: DFlyConfig, cfg: Hy4FlashConfig) -> None:
         raise ValueError(f"DFly draft_mlp_type={d.mlp_type!r}: dense or moe")
     if d.mlp_type == "moe" and not 0 < d.num_experts_per_tok <= d.num_experts:
         raise ValueError("DFly num_experts_per_tok out of range")
+    if d.mtp_fusion not in ("slot0", "fuse012"):
+        raise ValueError(f"DFly mtp_fusion={d.mtp_fusion!r}: this engine implements 'slot0' or 'fuse012' only")
+    if d.enable_hidden_correction == d.enable_logit_correction:
+        raise ValueError("DFly needs exactly one of hidden_correction or logit_correction enabled")
+    if d.sample_from_anchor and not d.enable_logit_correction:
+        raise ValueError("DFly sample_from_anchor=True is implemented with logit_correction only")
+    if d.enable_logit_correction:
+        if d.logit_correction_rank <= 0 or d.logit_correction_num_slots < d.draft_tokens:
+            raise ValueError(
+                f"DFly logit_correction needs rank > 0 and num_slots >= draft_tokens "
+                f"(got rank={d.logit_correction_rank}, num_slots={d.logit_correction_num_slots}, draft_tokens={d.draft_tokens})"
+            )
+    if d.rms_norm_eps is not None and abs(d.rms_norm_eps - cfg.rms_norm_eps) > 1e-12:
+        raise ValueError(f"DFly rms_norm_eps={d.rms_norm_eps!r} must match text rms_norm_eps={cfg.rms_norm_eps!r}")
 
 
 def dfly_config_from_dict(raw: dict, target: Hy4FlashConfig, path: str = "") -> DFlyConfig:
@@ -474,6 +534,7 @@ def dfly_config_from_dict(raw: dict, target: Hy4FlashConfig, path: str = "") -> 
         attentive_block_mode=str(raw.get("attentive_correction_block_mode", "gated")),
         attentive_block_kv_in=str(raw.get("attentive_correction_block_kv_in", "hidden_embed")),
         hidden_correction_intermediate_size=int(raw.get("hidden_correction_intermediate_size", target.hidden_size)),
+        sample_from_anchor=sample_anchor,
         prefix="layers.",
         norm_name="norm.weight",
         path=path,

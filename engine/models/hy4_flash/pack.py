@@ -89,8 +89,15 @@ def projections(cfg: Hy4FlashConfig, experts: bool = True, dfly_mlp: int | None 
             out += attn_projections(cfg, f"{d}{i}.self_attn.", cfg.sparse_attn)
             out += [(f"{d}{i}.mlp.gate_proj", dfly_mlp, H), (f"{d}{i}.mlp.up_proj", dfly_mlp, H), (f"{d}{i}.mlp.down_proj", H, dfly_mlp)]
         out += [(d + "mtp_fusion.eh_proj", H, 2 * H)]
-        out += [(d + "hidden_correction.gate_proj", None, 2 * H), (d + "hidden_correction.up_proj", None, 2 * H),
-                (d + "hidden_correction.down_proj", H, None)]
+        if cfg.dfly.enable_hidden_correction:
+            hc_i = cfg.dfly.hidden_correction_intermediate_size or None
+            out += [(d + "hidden_correction.gate_proj", hc_i, 2 * H), (d + "hidden_correction.up_proj", hc_i, 2 * H),
+                    (d + "hidden_correction.down_proj", H, hc_i)]
+        if cfg.dfly.enable_logit_correction:
+            lc_i = cfg.dfly.logit_correction_intermediate_size or None
+            lc_r = cfg.dfly.logit_correction_rank or None
+            out += [(d + "logit_correction.gate_proj", lc_i, 2 * H), (d + "logit_correction.up_proj", lc_i, 2 * H),
+                    (d + "logit_correction.down_proj", lc_r, lc_i), (d + "logit_correction.out_proj", cfg.vocab_size, lc_r)]
     return out
 
 
@@ -128,7 +135,14 @@ def plain_names(cfg: Hy4FlashConfig, dfly: bool = False) -> list[tuple[str, tupl
     if dfly and cfg.dfly is not None:
         d = "dfly_layers."
         out += [(d + "final_norm.weight", (H,)), (d + "mtp_fusion.enorm.weight", (H,)), (d + "mtp_fusion.hnorm.weight", (H,)),
-                (d + "mtp_fusion.gate", (H,)), (d + "hidden_correction.hidden_norm.weight", (H,)), (d + "hidden_correction.embed_norm.weight", (H,))]
+                (d + "mtp_fusion.gate", (H,))]
+        if cfg.dfly.mtp_fusion == "fuse012":
+            out += [(d + "mtp_fusion.gate1", (H,)), (d + "mtp_fusion.gate2", (H,))]
+        if cfg.dfly.enable_hidden_correction:
+            out += [(d + "hidden_correction.hidden_norm.weight", (H,)), (d + "hidden_correction.embed_norm.weight", (H,))]
+        if cfg.dfly.enable_logit_correction:
+            out += [(d + "logit_correction.hidden_norm.weight", (H,)), (d + "logit_correction.embed_norm.weight", (H,)),
+                    (d + "logit_correction.slot_scale", (cfg.dfly.logit_correction_num_slots,))]
         for i in range(cfg.dfly.layers):
             s = f"{d}{i}.self_attn."
             out += [(f"{d}{i}.input_layernorm.weight", (H,)), (f"{d}{i}.post_attention_layernorm.weight", (H,)), (s + "q_a_layernorm.weight", (qr,)),
@@ -174,10 +188,10 @@ class Hy4Pack:
                 raise FileNotFoundError(f"{fp}: the index names it, the pack does not have it")
             with open(fp, "rb") as f:
                 size = os.fstat(f.fileno()).st_size
-                raw = f.read(8)
-                if len(raw) != 8:
+                raw_len = f.read(8)
+                if len(raw_len) != 8:
                     raise ValueError(f"{fp}: truncated safetensors header length")
-                n = struct.unpack("<Q", raw)[0]
+                n = struct.unpack("<Q", raw_len)[0]
                 if n > size - 8:
                     raise ValueError(f"{fp}: safetensors header length {n} exceeds file size {size}")
                 hdr_raw = f.read(n)

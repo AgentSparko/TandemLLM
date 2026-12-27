@@ -547,12 +547,16 @@ class Hy4FlashServing:
     #: SPD-349 / SPD-376: the rows a joint pass keeps by lanes (each lands directly on a JOINT_ROWS graph bucket;
     #: full 6-row chains across 2..6 lanes, 8 lanes keep optimal 5 rows/lane = 40 rows where MoE expert diversity wins)
     JOINT_ROWS_AT = {2: 12, 3: 18, 4: 24, 5: 30, 6: 36, 7: 40, 8: 40}
+    #: Hy4.1-flash (DFly2.1, 7 drafted tokens -> 8-row chain): full 8-row chains up to 5 lanes, 6..8 lanes share 42..48
+    JOINT_ROWS_AT_D7 = {2: 16, 3: 24, 4: 32, 5: 40, 6: 42, 7: 48, 8: 48}
     #: the round runner's say on a joint graph's capture (server/round_runner.py sets it a round)
     joint_capture_ok = True
 
     def joint_policy(self) -> dict:
-        """SPD-349: the joint pass of this family: 40 rows (5 rows/lane at 8 lanes; each lane <= BLOCK) and, by
-        lanes, the rows a pass keeps (`JOINT_ROWS_AT`)."""
+        """SPD-349: the joint pass of this family: 40 rows (5 rows/lane at 8 lanes; each lane <= BLOCK) for 5-token
+        DFly2, or 48 rows for 7-token DFly2.1, and by lanes the rows a pass keeps."""
+        if self.cfg.dfly is not None and self.cfg.dfly.draft_tokens >= 7:
+            return {"max_rows": 48, "rows_at": dict(self.JOINT_ROWS_AT_D7)}
         return {"max_rows": 40, "rows_at": dict(self.JOINT_ROWS_AT)}
 
     def joint_stats(self) -> dict | None:
@@ -706,16 +710,19 @@ def _tensors(o) -> list:
 
 def profile_of(path: str) -> str:
     """The weight profile a pack is served as (it names the pack's price file): the running one when it is one of
-    this family's (QSE_WEIGHTS=hy4-...), else the pack's own bit rate (`quantization_config.bits`: hy4-3.08), else
-    hy4-<dir>. A start that sets no profile, or runs under another model's, still finds the pack's prices."""
+    this family's (QSE_WEIGHTS=hy4-... or hy41-...), else the pack's own bit rate (`quantization_config.bits`:
+    hy4-3.08 or hy41-3.56), else hy4-<dir>. A start that sets no profile, or runs under another model's, still
+    finds the pack's prices."""
     env = os.environ.get("QSE_WEIGHTS") or ""
-    if env.startswith("hy4-"):
+    if env.startswith(("hy4-", "hy41-")):
         return env
     try:
         with open(os.path.join(path, "config.json")) as f:
-            bits = (json.load(f).get("quantization_config") or {}).get("bits")
+            raw = json.load(f)
+        bits = (raw.get("quantization_config") or {}).get("bits")
+        prefix = "hy41" if raw.get("dfly_enable_logit_correction") else "hy4"
         if bits is not None:
-            return f"hy4-{float(bits):g}"
+            return f"{prefix}-{float(bits):g}"
     except (OSError, ValueError, TypeError):
         pass
     return "hy4-" + os.path.basename(os.path.normpath(path))
@@ -889,13 +896,16 @@ def serve(a, ctx) -> dict:
             drafter = dfly_drafter(srv, a.model, a.corpus, ctx.log)
             a.k = max(int(a.k or 0), srv.cfg.dfly.draft_tokens)
     ctx.mark("drafters")
-    describe = (f"Hy4-flash {a.model} (exl3): load {info['load'].get('total_s')} s, drafter "
-                f"{'DFly2 + lookup + StairCut' if drafter is not None else 'none'}, Engram tables {_S.get('HY4_TABLE')}, "
+    is_v41 = bool(srv.cfg.dfly is not None and srv.cfg.dfly.enable_logit_correction)
+    model_label = "Hy4.1-flash" if is_v41 else "Hy4-flash"
+    dfly_ver = "DFly2.1" if is_v41 else "DFly2"
+    describe = (f"{model_label} {a.model} (exl3): load {info['load'].get('total_s')} s, drafter "
+                f"{f'{dfly_ver} + lookup + StairCut' if drafter is not None else 'none'}, Engram tables {_S.get('HY4_TABLE')}, "
                 f"max_len {a.max_len:,},")
     return {"engine": srv, "tok": tok, "drafter": drafter, "path": a.model, "device": info["device"], "cfg": None, "w": None,
             "describe": describe,
             "serving": {"tree": drafter is not None, "sampled_tree": "det", "relax": Relax(1.0, 1),
                         "weights_info": {"format": "exl3", "weights": a.model,
-                                         "drafters": "DFly2 + lookup" if drafter is not None else None,
+                                         "drafters": f"{dfly_ver} + lookup" if drafter is not None else None,
                                          "load_s": info["load"].get("total_s"), "self_check": info["self_check"],
                                          "kv_cache": "bf16 latents", "tables": info["tables"]}}}

@@ -46,6 +46,8 @@ class DFlyHead:
         if d is None:
             raise ValueError("this checkpoint's config names no DFly draft layers")
         self.d, self.depth = d, d.draft_tokens
+        self.q_rows = self.depth if d.sample_from_anchor else self.depth + 1
+        self._slot_off = 0 if d.sample_from_anchor else 1
         self.W = W if W is not None else getattr(self.fn, "dfly_weights", None) or self.fn.W
         self.banks = banks if banks is not None else getattr(self.fn, "dfly_banks", None) or {}
         self.draft_head = draft_head if draft_head is not None else getattr(self.fn, "draft_head", None)
@@ -97,10 +99,18 @@ class DFlyHead:
             pk = self.W.get(self._key(s + "kv_b_proj.packed"))
             if pk is not None and fn.device.type == "cuda" and NV.fits_xh(pk, hc_heads, a.nope + a.v, a.nope, a.v):
                 self.hc_vpk = pk
-            self.buf["hc_blk"] = torch.zeros(self.depth + 1, c.kv_lora_rank + a.rope, dtype=fn.dtype, device=dev)
+            self.buf["hc_blk"] = torch.zeros(self.q_rows, c.kv_lora_rank + a.rope, dtype=fn.dtype, device=dev)
             self._hc_back_full = torch.arange(self.depth, -1, -1, device=dev)
-        self._mask = torch.full((self.depth,), d.mask_token_id, dtype=torch.int64, device=dev)
-        self._tril = torch.ones(self.depth + 1, self.depth + 1, dtype=torch.bool, device=dev).tril()
+        self._gate = self.w("mtp_fusion.gate").to(dev, fn.dtype)
+        if d.mtp_fusion == "fuse012":
+            self._gate1 = self.w("mtp_fusion.gate1").to(dev, fn.dtype)
+            self._gate2 = self.w("mtp_fusion.gate2").to(dev, fn.dtype)
+        else:
+            self._gate1 = self._gate2 = None
+        self._lc_slot_scale = (self.w("logit_correction.slot_scale").float().to(dev)
+                               if d.enable_logit_correction else None)
+        self._mask = torch.full((max(self.q_rows - 1, 0),), d.mask_token_id, dtype=torch.int64, device=dev)
+        self._tril = torch.ones(self.q_rows, self.q_rows, dtype=torch.bool, device=dev).tril()
         self.graphs = graphs and dev.type == "cuda"
         self.graph = None
         self.graph_keyed = None
@@ -148,12 +158,19 @@ class DFlyHead:
         d = self.d
         for i in range(d.layers):
             _try_exl3_group(("qkv", i), [f"{i}.self_attn.linear_gate.weight", f"{i}.self_attn.q_a_proj.weight"])
-            if d.mlp_type != "dense":
+            if d.mlp_type == "dense":
+                _try_exl3_group(("mlp_dense", i), [f"{i}.mlp.gate_proj.weight", f"{i}.mlp.up_proj.weight"])
+            else:
                 _try_exl3_group(("mlp", i), [
                     f"{i}.mlp.routed_expert_down_proj.weight",
                     f"{i}.mlp.shared_experts.gate_proj.weight",
                     f"{i}.mlp.shared_experts.up_proj.weight",
                 ])
+        if d.enable_logit_correction:
+            _try_exl3_group(("lc_gu",), [
+                "logit_correction.gate_proj.weight",
+                "logit_correction.up_proj.weight",
+            ])
         if d.attentive_correction:
             _try_exl3_group(("hc_exl3",), [
                 "hidden_correction.attention.q_in.weight",
@@ -284,16 +301,13 @@ class DFlyHead:
             heads[0].run(heads[0].srv.st)
             return
         h0 = heads[0]
-        fn, d, depth, Q, B = h0.fn, h0.d, h0.depth, h0.depth + 1, len(heads)
+        fn, d, depth, Q, B = h0.fn, h0.d, h0.depth, h0.q_rows, len(heads)
         sts = [h.srv.st for h in heads]
         anchors = torch.cat([h.buf["ctl"][:1] for h in heads])
         Lts = [h.buf["ctl"][1] for h in heads]
         deltas = [h.buf["ctl"][2] for h in heads]
         th_cat = torch.cat([h.buf["th"] for h in heads])
-        e_anc = fn.embed(anchors)
-        h_anc = h0.fuse(e_anc, th_cat)
-        e_mask = fn.embed(h0._mask)
-        h = torch.cat([torch.cat((h_anc[b:b + 1], e_mask)) for b in range(B)], dim=0)
+        h = h0._block_in(anchors, th_cat).reshape(B * Q, -1)
         cos = torch.cat([fn.rope(fn.pos3((Lts[b] + deltas[b]) + fn.ar(Q)), SPARSE)[0] for b in range(B)], dim=0)
         sin = torch.cat([fn.rope(fn.pos3((Lts[b] + deltas[b]) + fn.ar(Q)), SPARSE)[1] for b in range(B)], dim=0)
         R = fn.cfg.kv_lora_rank
@@ -346,6 +360,18 @@ class DFlyHead:
 
         h = fn.rms(h, h0.w("final_norm.weight")).view(B, Q, -1)
         prev = anchors
+        if d.enable_logit_correction:
+            so = h0._slot_off
+            base_logits = fn.head(h[:, so:so + depth].reshape(B * depth, -1), w=h0.draft_head).float().view(B, depth, -1)
+            ss = h0._lc_slot_scale
+            for j in range(depth):
+                lg_j = base_logits[:, j] + h0.logit_correct(h[:, j + so], fn.embed(prev)) * ss[j]
+                top = torch.topk(torch.softmax(lg_j, dim=-1), 2, dim=-1)
+                for b, hd in enumerate(heads):
+                    hd.buf["tok"][j].copy_(top.indices[b])
+                    hd.buf["prob"][j].copy_(top.values[b])
+                prev = top.indices[:, 0]
+            return
         if d.attentive_correction:
             a, sc_s = h0.hc_shape, "hidden_correction.attention."
             cos_q = cos.view(B, Q, -1)
@@ -579,8 +605,16 @@ class DFlyHead:
         use_fr = bool(fn.fused and getattr(fn, "opt_fused_rot", False) and fn.block_rows and fn._zmat_avail
                       and fn.dtype == torch.bfloat16)
         if self.d.mlp_type == "dense":
-            g = F.silu(self._lin(x, m + "gate_proj.weight"))
-            return self._lin(g * self._lin(x, m + "up_proj.weight"), m + "down_proj.weight")
+            if ("mlp_dense", i) in self._groups:
+                g_lin, u_lin = self._lin_group(x, ("mlp_dense", i))
+            else:
+                g_lin = self._lin(x, m + "gate_proj.weight")
+                u_lin = self._lin(x, m + "up_proj.weight")
+            w_dn = self.w(m + "down_proj.weight")
+            if (use_fr and hasattr(w_dn, "suh") and w_dn.suh.shape[0] == 1
+                    and w_dn.K == g_lin.shape[-1] and id(w_dn) not in fn.cuts):
+                return NV.dense_rows_wide_xh(NV.silu_mul_rot_in(g_lin, u_lin, w_dn.suh), w_dn)
+            return self._lin(F.silu(g_lin) * u_lin, m + "down_proj.weight")
         bias = self.W.get(self._key(m + "expert_bias"))
         if bias is None:
             bias = self.w(m + "gate.e_score_correction_bias")
@@ -636,13 +670,12 @@ class DFlyHead:
         use_fr = bool(fn.fused and getattr(fn, "opt_fused_rot", False) and fn.block_rows
                       and fn._zmat_avail and fn.dtype == torch.bfloat16)
         grps = h0._groups
-        depth, Q, B = h0.depth, h0.depth + 1, len(lanes)
+        depth, Q, B = h0.depth, h0.q_rows, len(lanes)
         R, dt = c.kv_lora_rank, fn.dtype
         ctl = torch.stack([hd.buf["ctl"] for hd, _ in lanes])                  # [B, 3]: anchor, length, delta
         anchors, Lt = ctl[:, 0], ctl[:, 1].contiguous()
         th = torch.cat([hd.buf["th"] for hd, _ in lanes])
-        h = torch.cat((h0._fuse_f(fn.embed(anchors), th).unsqueeze(1), fn.embed(h0._mask).unsqueeze(0).expand(B, -1, -1)), dim=1)
-        h = h.reshape(B * Q, -1).contiguous()
+        h = h0._block_in_f(anchors, th).reshape(B * Q, -1).contiguous()
         pos = torch.cat([(ctl[b, 1] + ctl[b, 2]) + fn.ar(Q) for b in range(B)])
         cos, sin = fn.rope(fn.pos3(pos), SPARSE)
         cos, sin = cos.contiguous(), sin.contiguous()
@@ -658,7 +691,7 @@ class DFlyHead:
             q = h0._lin(qres, s + "q_b_proj.weight").contiguous().view(B * Q, a.heads, a.qk)
             K_.rot(q, cos, sin, a.nope)
             own = h0._key_rows(x, s + "kv_a_proj_with_mqa.weight", s + "kv_a_layernorm.weight", cos, sin)
-            if use_dfly_cuda and Q == 6 and a.heads == 32 and a.nope == 192 and a.rope == 64 and a.v == 256:
+            if use_dfly_cuda and Q in (6, 7) and a.heads == 32 and a.nope == 192 and a.rope == 64 and a.v == 256:
                 lat_p, pq_p, pok_p, caps, n_ctx = DFlyHead._lane_ptrs(fn, lanes, d.index_layers[i], d.kv_layers[i], ptrs)
                 if n_ctx % 32 == 0:
                     qa = NV.heads_qa_bf16(q[..., :a.nope], h0.wk[i])
@@ -701,7 +734,42 @@ class DFlyHead:
         ckeys = torch.stack([hd.buf["ckey"] for hd, _ in lanes]) if any_keyed else None
         cpar = torch.stack([hd.buf["cpar"] for hd, _ in lanes]) if any_keyed else None
         vocab_v = int(c.vocab_size)
-        if d.attentive_correction:
+        if d.enable_logit_correction:
+            so = h0._slot_off
+            h_pred = hN[:, so:so + depth].reshape(B * depth, -1)
+            base_logits = h0._head_f(h_pred).view(B, depth, -1)
+            use_lc_gu = ("lc_gu",) in grps
+            w_lcd = h0.w("logit_correction.down_proj.weight")
+            can_lc_fr = bool(use_fr and hasattr(w_lcd, "suh") and w_lcd.suh.shape[0] == 1 and id(w_lcd) not in fn.cuts)
+            ss = h0._lc_slot_scale
+            for j in range(depth):
+                inp = h0._lc_corr_f(hN[:, j + so], fn.embed(prev))
+                if use_lc_gu:
+                    lc_g, lc_u = h0._lin_group(inp, ("lc_gu",))
+                else:
+                    lc_g = h0._lin(inp, "logit_correction.gate_proj.weight")
+                    lc_u = h0._lin(inp, "logit_correction.up_proj.weight")
+                if can_lc_fr and w_lcd.K == lc_g.shape[-1]:
+                    lc_low = NV.dense_rows_wide_xh(NV.silu_mul_rot_in(lc_g, lc_u, w_lcd.suh), w_lcd)
+                else:
+                    lc_low = h0._lin(F.silu(lc_g) * lc_u, "logit_correction.down_proj.weight")
+                lg_j = base_logits[:, j] + h0._lc_out_f(lc_low) * ss[j]
+                if opt_dfly:
+                    if any_keyed:
+                        tk_j, pr_j, z_j = K_OPT.lse_top2(lg_j, return_z=True)
+                        K_OPT.coupled_pick(lg_j, None, ckeys[:, j], cpar, z_j, tk_j, pr_j, vocab_v)
+                    else:
+                        tk_j, pr_j = K_OPT.lse_top2(lg_j)
+                else:
+                    top = torch.topk(torch.softmax(lg_j, dim=-1), 2, dim=-1)
+                    tk_j, pr_j = top.indices.clone(), top.values.clone()
+                    if any_keyed:
+                        K_OPT.coupled_pick_ref(lg_j, None, [int(hd.keyed[0][j]) if hd.keyed is not None else 0 for hd, _ in lanes],
+                                               cpar, vocab_v, tk_j, pr_j)
+                toks.append(tk_j)
+                probs.append(pr_j)
+                prev = tk_j[:, 0]
+        elif d.attentive_correction:
             a, sc = h0.hc_shape, "hidden_correction.attention."
             cq, sq = cos.view(B, Q, -1), sin.view(B, Q, -1)
             hc_flash_ok = (use_dfly_cuda and a.heads == 32 and a.nope == 192 and a.rope == 64 and a.v == 256)
@@ -854,12 +922,47 @@ class DFlyHead:
             return self.fn.head(c, w=self.draft_head).float()
         return self.fn.lin_any(c.contiguous(), w).float()
 
-    def _fuse_f(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    def _fuse_proj_f(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
         x = torch.cat((self._norm(e, "mtp_fusion.enorm.weight"), self._norm(h.to(e.dtype), "mtp_fusion.hnorm.weight")), dim=-1)
-        return e + self.w("mtp_fusion.gate").to(e.device, e.dtype) * self._lin(x, "mtp_fusion.eh_proj.weight")
+        return self._lin(x, "mtp_fusion.eh_proj.weight")
+
+    def _fuse_f(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        return e + self._gate * self._fuse_proj_f(e, h)
+
+    def _block_in_f(self, anchors: torch.Tensor, th: torch.Tensor) -> torch.Tensor:
+        fn, B, Q = self.fn, anchors.shape[0], self.q_rows
+        e_anc = fn.embed(anchors)
+        fused = self._fuse_proj_f(e_anc, th)
+        s0 = (e_anc + self._gate * fused).unsqueeze(1)
+        if Q <= 1:
+            return s0
+        e_mask = fn.embed(self._mask)
+        if self.d.mtp_fusion == "fuse012":
+            parts = [s0, (e_mask[0:1] + self._gate1 * fused).unsqueeze(1)]
+            if Q > 2:
+                parts.append((e_mask[1:2] + self._gate2 * fused).unsqueeze(1))
+            if Q > 3:
+                parts.append(e_mask[2:].unsqueeze(0).expand(B, -1, -1))
+            return torch.cat(parts, dim=1)
+        return torch.cat((s0, e_mask.unsqueeze(0).expand(B, -1, -1)), dim=1)
 
     def _corr_f(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         return torch.cat((self._norm(h, "hidden_correction.hidden_norm.weight"), self._norm(e, "hidden_correction.embed_norm.weight")), dim=-1)
+
+    def _lc_corr_f(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        return torch.cat((self._norm(h, "logit_correction.hidden_norm.weight"), self._norm(e, "logit_correction.embed_norm.weight")), dim=-1)
+
+    def _lc_out_f(self, lc_low: torch.Tensor) -> torch.Tensor:
+        """Low-rank logit correction output projection `[B, rank] -> fp32 [B, vocab]` (EXL3 or plain)."""
+        w = self.w("logit_correction.out_proj.weight")
+        fn = self.fn
+        if hasattr(w, "bf16_cached"):
+            return fn.lin_any(lc_low.contiguous(), w).float()
+        n = fn.cuts.get(id(w))
+        if lc_low.shape[-1] < w.shape[1]:
+            lc_low = F.pad(lc_low, (0, w.shape[1] - lc_low.shape[-1]))
+        y = fn._rows_mm(lc_low.contiguous(), w).float()
+        return y if n is None else y[:, :n]
 
     # --- the arithmetic ----------------------------------------------------------------------------
     def _key(self, name: str) -> str:
@@ -872,15 +975,44 @@ class DFlyHead:
     def w(self, name: str):
         return self.W[self._key(name)]
 
-    def fuse(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    def _fuse_proj(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
         fn = self.fn
         x = torch.cat((fn.rms(e, self.w("mtp_fusion.enorm.weight")), fn.rms(h.to(e.dtype), self.w("mtp_fusion.hnorm.weight"))), dim=-1)
-        return e + self.w("mtp_fusion.gate").to(e.device, e.dtype) * fn.lin(x, self.w("mtp_fusion.eh_proj.weight"))
+        return fn.lin(x, self.w("mtp_fusion.eh_proj.weight"))
+
+    def fuse(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        return e + self._gate * self._fuse_proj(e, h)
+
+    def _block_in(self, anchors: torch.Tensor, th: torch.Tensor) -> torch.Tensor:
+        fn, B, Q = self.fn, anchors.shape[0], self.q_rows
+        e_anc = fn.embed(anchors)
+        fused = self._fuse_proj(e_anc, th)
+        s0 = (e_anc + self._gate * fused).unsqueeze(1)
+        if Q <= 1:
+            return s0
+        e_mask = fn.embed(self._mask)
+        if self.d.mtp_fusion == "fuse012":
+            parts = [s0, (e_mask[0:1] + self._gate1 * fused).unsqueeze(1)]
+            if Q > 2:
+                parts.append((e_mask[1:2] + self._gate2 * fused).unsqueeze(1))
+            if Q > 3:
+                parts.append(e_mask[2:].unsqueeze(0).expand(B, -1, -1))
+            return torch.cat(parts, dim=1)
+        return torch.cat((s0, e_mask.unsqueeze(0).expand(B, -1, -1)), dim=1)
 
     def _corr_input(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         fn = self.fn
         return torch.cat((fn.rms(h, self.w("hidden_correction.hidden_norm.weight")),
                           fn.rms(e, self.w("hidden_correction.embed_norm.weight"))), dim=-1)
+
+    def logit_correct(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        """Low-rank logit correction delta `[B, vocab]` fp32 (before slot_scale)."""
+        fn = self.fn
+        x = torch.cat((fn.rms(h, self.w("logit_correction.hidden_norm.weight")),
+                       fn.rms(e, self.w("logit_correction.embed_norm.weight"))), dim=-1)
+        g = F.silu(fn.lin(x, self.w("logit_correction.gate_proj.weight")))
+        low = fn.lin(g * fn.lin(x, self.w("logit_correction.up_proj.weight")), self.w("logit_correction.down_proj.weight"))
+        return fn.lin(low, self.w("logit_correction.out_proj.weight")).float()
 
     def correct(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         fn = self.fn
@@ -959,11 +1091,10 @@ class DFlyHead:
         return h + fn.rms(routed + shared, self.w(m + "combine_output_norm.weight"))
 
     def _hidden_and_rope(self, st) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The staged block's rows after the draft layers and their norm [depth + 1, H], plus block RoPE."""
+        """The staged block's rows after the draft layers and their norm [q_rows, H], plus block RoPE."""
         fn, d, b = self.fn, self.d, self.buf
-        Q, Lt, dlt = self.depth + 1, b["ctl"][1], b["ctl"][2]
-        e = fn.embed(torch.cat((b["ctl"][:1], self._mask)))
-        h = torch.cat((self.fuse(e[:1], b["th"]), e[1:]))
+        Q, Lt, dlt = self.q_rows, b["ctl"][1], b["ctl"][2]
+        h = self._block_in(b["ctl"][:1], b["th"]).squeeze(0)
         cos, sin = fn.rope(fn.pos3((Lt + dlt) + fn.ar(Q)), SPARSE)
         for i in range(d.layers):
             pi = st.pick_layers.index(d.index_layers[i])
@@ -987,6 +1118,21 @@ class DFlyHead:
         h, cos, sin = self._hidden_and_rope(st)
         prev = b["ctl"][:1]
         vocab_v = int(self.cfg.vocab_size)
+        if self.d.enable_logit_correction:
+            so = self._slot_off
+            base_logits = fn.head(h[so:so + self.depth], w=self.draft_head).float()
+            ss = self._lc_slot_scale
+            for j in range(self.depth):
+                lg_j = base_logits[j:j + 1] + self.logit_correct(h[j + so:j + so + 1], fn.embed(prev)) * ss[j]
+                top = torch.topk(torch.softmax(lg_j[0], dim=-1), 2)
+                tk_j, pr_j = top.indices.unsqueeze(0).clone(), top.values.unsqueeze(0).clone()
+                if self.keyed is not None:
+                    from engine.models.hy4_flash import kernels_opt as K_OPT
+                    K_OPT.coupled_pick_ref(lg_j, None, [int(self.keyed[0][j])], b["cpar"].unsqueeze(0), vocab_v, tk_j, pr_j)
+                b["tok"][j].copy_(tk_j[0])
+                b["prob"][j].copy_(pr_j[0])
+                prev = tk_j[0, :1]
+            return
         if self.d.attentive_correction:
             Lt = b["ctl"][1]
             pi = st.pick_layers.index(self.hc_idx_layer)

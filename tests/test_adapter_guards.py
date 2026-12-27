@@ -265,7 +265,11 @@ GOLDEN_FP4 = {
     # hc_fast, DFly2 split-K Flash-MLA & packed 3.5-bit kv_b_proj; 0-bit parity on target)
     # 47d7446a changed draft pointer lifetimes and pending prefill reads. Invalidate older entries.
     # shared EXL3 + engine/vision.py Span.offset=0 (0-bit verified: 11/11 P1 equal)
-    "hy_v4_flash": "8343c55e8d2d497b5b61c7ce7e82f1bf0986973a4f25700f3e6a8392ef9e3722",
+    # Hy4.1-flash (v0.26.0): target="stored" Engram tables (engram_fp8_embedding=False), embedded 5-layer DFly2.1
+    # (block_size=8, 7 drafted tokens, fuse012, sample_from_anchor, low-rank rank-128 logit_correction, Q=7 split-K
+    # Flash-MLA + packed kv_b_proj vdense_xh), Hy4Pack.open header-length variable shadow fix, 2-mode chat_template
+    # reasoning_effort detection, and hy41-3.56 profile/price resolution (Hy4-flash & DFly2-B6 paths bit-identical)
+    "hy_v4_flash": "19457b6da99c1fa7f84ab0446ef73e83f27eb1b2392204b1d56f08019bb25ba5",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,

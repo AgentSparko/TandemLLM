@@ -1,0 +1,15 @@
+{
+  "model": "hy4.1-flash",
+  "label": "Hy4.1-flash",
+  "packs": ["hy41-*"],
+  "context_limit": 262144,
+  "max_output": 32768,
+  "effort_default": "medium",
+  "capabilities": {
+    "thinking": true,
+    "tools": true,
+    "vision": true,
+    "structured": false,
+    "parallel_tool_calls": true
+  }
+}

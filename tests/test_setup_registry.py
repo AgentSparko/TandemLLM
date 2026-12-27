@@ -633,7 +633,8 @@ def test_the_mock_copy():
 MOCKED = (
     "qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b",
 ) + NEMOTRON_TABLES + ("inkling-2-mini", "minicpm5-15b-a2.5b", "qwen4-35b-a3b", "hc-cascade-qwen4-35b-a3b",
-                       "nemochonk-nano-95b-a7b", "muse-glimmer-1.5-30b", "nemotron-labs-cascade-3-30b-a3b")
+                       "nemochonk-nano-95b-a7b", "muse-glimmer-1.5-30b", "nemotron-labs-cascade-3-30b-a3b",
+                       "hy4.1-flash")
 
 
 def test_tool_eval_validation():

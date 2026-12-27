@@ -415,9 +415,13 @@ class EngramTable:
         self.prefix = p
         if self.meta.get("format") != "exl3_ngram_trellis" or str(self.meta.get("codebook", "mul1")) != "mul1":
             raise ValueError(f"{path}: not an exl3_ngram_trellis table on the mul1 codebook ({self.meta})")
-        if self.meta.get("target") != "fp8_e4m3_row_round_trip":
-            raise ValueError(f"{path}: rows target {self.meta.get('target')!r}; this reader expects rows that already "
-                             "went through the e4m3 round trip")
+        target = self.meta.get("target")
+        if target == "fp8_e4m3_row_round_trip":
+            self.fp8_done = True
+        elif target == "stored":
+            self.fp8_done = False
+        else:
+            raise ValueError(f"{path}: rows target {target!r}; this reader expects 'fp8_e4m3_row_round_trip' or 'stored'")
         t = hdr.get(p + "trellis")
         if t is None or t["dtype"] != "I16" or len(t["shape"]) != 2:
             raise ValueError(f"{path}: no int16 row array {p}trellis")

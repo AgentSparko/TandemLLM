@@ -464,6 +464,192 @@ def test_lane_tables_belong_to_capture_generation():
     assert DFlyHead._lane_ptrs(*args, single) is old
 
 
+TOP_V41 = dict(
+    dfly_num_hidden_layers=2, dfly_mask_token_id=9, dfly_target_index_layer=[1, 5], dfly_target_kv_layers=[1, 5],
+    dfly_target_index_topk=8, dfly_block_size=6, dfly_mtp_fusion="fuse012", dfly_use_mtp_fuse012=True,
+    dfly_sample_from_anchor=True, dfly_enable_hidden_correction=False, dfly_hidden_correction_intermediate_size=None,
+    dfly_enable_logit_correction=True, dfly_logit_correction_intermediate_size=32, dfly_logit_correction_rank=16,
+    dfly_logit_correction_num_slots=5, dfly_intermediate_size=48, dfly_mlp_type="dense", dfly_rms_norm_eps=1e-5,
+    dfly_attn_causal=True, dfly_attn_post_proj_norm=True, dfly_enable_ihc=False, dfly_has_own_lm_head=False,
+    dfly_enable_confidence_head=True, dfly_confidence_head_with_lc=True, dfly_enable_lm_head_fp32=False,
+)
+
+
+def dfly21_weights(cfg, seed=17) -> dict:
+    g = torch.Generator().manual_seed(seed)
+
+    def m(*shape):
+        return torch.randn(*shape, generator=g) * (0.3 if len(shape) == 1 else 0.2)
+    H, R, qr, a, I = cfg.hidden_size, cfg.kv_lora_rank, cfg.q_lora_rank, cfg.sparse_attn, cfg.dfly.intermediate_size
+    lc_i, lc_r, lc_s = cfg.dfly.logit_correction_intermediate_size, cfg.dfly.logit_correction_rank, cfg.dfly.logit_correction_num_slots
+    W = {
+        "dfly_layers.final_norm.weight": m(H),
+        "dfly_layers.mtp_fusion.eh_proj.weight": m(H, 2 * H),
+        "dfly_layers.mtp_fusion.enorm.weight": m(H),
+        "dfly_layers.mtp_fusion.hnorm.weight": m(H),
+        "dfly_layers.mtp_fusion.gate": m(H),
+        "dfly_layers.mtp_fusion.gate1": m(H),
+        "dfly_layers.mtp_fusion.gate2": m(H),
+        "dfly_layers.logit_correction.hidden_norm.weight": m(H),
+        "dfly_layers.logit_correction.embed_norm.weight": m(H),
+        "dfly_layers.logit_correction.slot_scale": torch.linspace(0.9, 1.3, lc_s),
+        "dfly_layers.logit_correction.gate_proj.weight": m(lc_i, 2 * H),
+        "dfly_layers.logit_correction.up_proj.weight": m(lc_i, 2 * H),
+        "dfly_layers.logit_correction.down_proj.weight": m(lc_r, lc_i),
+        "dfly_layers.logit_correction.out_proj.weight": m(cfg.vocab_size, lc_r),
+    }
+    for i in range(cfg.dfly.layers):
+        p, s = f"dfly_layers.{i}.", f"dfly_layers.{i}.self_attn."
+        W[p + "input_layernorm.weight"], W[p + "post_attention_layernorm.weight"] = m(H), m(H)
+        W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"], W[p + "mlp.down_proj.weight"] = m(I, H), m(I, H), m(H, I)
+        W[s + "linear_gate.weight"], W[s + "q_a_proj.weight"], W[s + "q_a_layernorm.weight"] = m(a.heads * a.v, H), m(qr, H), m(qr)
+        W[s + "q_b_proj.weight"], W[s + "kv_a_proj_with_mqa.weight"] = m(a.heads * a.qk, qr), m(R + a.rope, H)
+        W[s + "kv_a_layernorm.weight"], W[s + "kv_b_proj.weight"] = m(R), m(a.heads * (a.nope + a.v), R)
+        W[s + "o_proj.weight"], W[s + "post_proj_norm.weight"], W[s + "learnable_sink_param"] = m(H, a.heads * a.v), m(H), m(a.heads)
+    return W
+
+
+def test_dfly21_config_fuse012_and_logit_correction_parity():
+    """Hy4.1-flash DFly2.1: config parsing, fuse012 + sample_from_anchor + low-rank logit_correction
+    against an independent plain reference, multi-lane run_packed parity, and exact greedy decode."""
+    cfg = config_from_dict({**TOP_V41, "text_config": dict(TINY, model_type="hy_v4_flash", engram_fp8_embedding=False)}, "tiny41")
+    d = cfg.dfly
+    assert d.draft_tokens == 5 and d.mtp_fusion == "fuse012" and d.sample_from_anchor
+    assert d.enable_logit_correction and not d.enable_hidden_correction and not cfg.engram_fp8_embedding
+    # conflicting or unsupported combinations are rejected loudly
+    for bad_over in (
+        {"dfly_use_mtp_fuse012": False},
+        {"dfly_enable_hidden_correction": True},  # both corrections enabled
+        {"dfly_enable_hidden_correction": True, "dfly_enable_logit_correction": False, "dfly_sample_from_anchor": True},
+    ):
+        bad = dict(TOP_V41, **bad_over)
+        try:
+            config_from_dict({**bad, "text_config": dict(TINY, model_type="hy_v4_flash")}, "bad")
+            raise AssertionError(f"invalid DFly2.1 config passed: {bad_over}")
+        except ValueError:
+            pass
+
+    W, tables = random_weights(cfg)
+    W.update(dfly21_weights(cfg))
+    eng = Hy4FlashEngine(cfg, W, tables, dtype=torch.float32, max_len=256)
+    srv = Hy4FlashServing(eng, 256)
+    head = DFlyHead(srv)
+    assert head.depth == 5 and head.q_rows == 5 and head._slot_off == 0
+    assert srv.joint_policy()["max_rows"] == 40  # draft_tokens=5 uses standard 40-row policy
+
+    ids = tokens(32, 9)
+    lg = srv.forward(torch.tensor(ids), start=0)
+    anchor = int(lg[0, 0].argmax())
+    th = srv.last_streams()
+    got_h = head.hidden(anchor, th, srv.st)
+
+    # Independent plain reference of fuse012 + sample_from_anchor + logit_correction (Q=5 exercises e_mask[2:])
+    def rms(x, w):
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + cfg.rms_norm_eps)) * w
+
+    Q, L, a, R = 5, srv.st.length, cfg.sparse_attn, cfg.kv_lora_rank
+    e_anc = W["embed_tokens.weight"][anchor:anchor + 1]
+    e_msk = W["embed_tokens.weight"][d.mask_token_id:d.mask_token_id + 1]
+    f_in = torch.cat((rms(e_anc, W["dfly_layers.mtp_fusion.enorm.weight"]),
+                      rms(th, W["dfly_layers.mtp_fusion.hnorm.weight"])), dim=-1)
+    fused = f_in @ W["dfly_layers.mtp_fusion.eh_proj.weight"].T
+    h = torch.cat((
+        e_anc + W["dfly_layers.mtp_fusion.gate"] * fused,
+        e_msk + W["dfly_layers.mtp_fusion.gate1"] * fused,
+        e_msk + W["dfly_layers.mtp_fusion.gate2"] * fused,
+        e_msk,
+        e_msk,
+    ), dim=0)
+    cos, sin = eng.rope(eng.pos3(torch.arange(L, L + Q)), "sparse")
+    for i in range(d.layers):
+        p, s = f"dfly_layers.{i}.", f"dfly_layers.{i}.self_attn."
+        x = rms(h, W[p + "input_layernorm.weight"])
+        qres = rms(x @ W[s + "q_a_proj.weight"].T, W[s + "q_a_layernorm.weight"])
+        q = (qres @ W[s + "q_b_proj.weight"].T).view(Q, a.heads, a.qk)
+        q = torch.cat((q[..., :a.nope], rotate(q[..., a.nope:], cos[:, None], sin[:, None])), -1)
+        ckv = x @ W[s + "kv_a_proj_with_mqa.weight"].T
+        own = torch.cat((rms(ckv[:, :R], W[s + "kv_a_layernorm.weight"]), rotate(ckv[:, R:], cos, sin)), -1)
+        pq, ok = srv.st.picks[d.index_layers[i]]
+        rows = [int(x_) for x_, k in zip(pq.tolist(), ok.tolist()) if k and x_ < L]
+        lat = torch.cat((srv.st.lat[d.kv_layers[i]][torch.tensor(rows, dtype=torch.int64)].float(), own))
+        kv = (lat[:, :R] @ W[s + "kv_b_proj.weight"].T).view(-1, a.heads, a.nope + a.v)
+        keys = torch.cat((kv[..., :a.nope], lat[:, None, R:].expand(-1, a.heads, -1)), -1)
+        vals = kv[..., a.nope:]
+        sc = torch.einsum("qhd,nhd->hqn", q, keys) * a.qk ** -0.5
+        mask = torch.cat((torch.ones(Q, len(rows), dtype=torch.bool), torch.ones(Q, Q, dtype=torch.bool).tril()), -1)
+        sc = sc.masked_fill(~mask[None], float("-inf"))
+        sc = torch.cat((sc, W[s + "learnable_sink_param"].view(-1, 1, 1).expand(-1, Q, 1)), -1)
+        pr = torch.softmax(sc, -1)[..., :-1]
+        y = (torch.einsum("hqn,nhv->qhv", pr, vals) * torch.sigmoid(x @ W[s + "linear_gate.weight"].T).view(Q, a.heads, a.v)).reshape(Q, -1)
+        h = h + rms(y @ W[s + "o_proj.weight"].T, W[s + "post_proj_norm.weight"])
+        x = rms(h, W[p + "post_attention_layernorm.weight"])
+        h = h + (F.silu(x @ W[p + "mlp.gate_proj.weight"].T) * (x @ W[p + "mlp.up_proj.weight"].T)) @ W[p + "mlp.down_proj.weight"].T
+    want_h = rms(h, W["dfly_layers.final_norm.weight"])
+    h_err = (got_h - want_h).abs().max().item()
+    assert h_err < 2e-5, h_err
+
+    base_lg = want_h @ W["lm_head.weight"].T
+    prev = anchor
+    want_toks, want_probs = [], []
+    ss = W["dfly_layers.logit_correction.slot_scale"].float()
+    for j in range(Q):
+        inp = torch.cat((rms(want_h[j:j + 1], W["dfly_layers.logit_correction.hidden_norm.weight"]),
+                         rms(W["embed_tokens.weight"][prev:prev + 1], W["dfly_layers.logit_correction.embed_norm.weight"])), dim=-1)
+        low = (F.silu(inp @ W["dfly_layers.logit_correction.gate_proj.weight"].T)
+               * (inp @ W["dfly_layers.logit_correction.up_proj.weight"].T)) @ W["dfly_layers.logit_correction.down_proj.weight"].T
+        lg_j = base_lg[j:j + 1] + (low @ W["dfly_layers.logit_correction.out_proj.weight"].T) * ss[j]
+        top = torch.topk(torch.softmax(lg_j[0], dim=-1), 2)
+        want_toks.append(top.indices.tolist())
+        want_probs.append(top.values.tolist())
+        prev = int(top.indices[0])
+
+    got_toks, got_probs = head.draft(anchor, th, srv.st)
+    assert got_toks == want_toks, (got_toks, want_toks)
+    p_err = max(abs(a_ - b_) for r1, r2 in zip(got_probs, want_probs) for a_, b_ in zip(r1, r2))
+    assert p_err < 2e-5, p_err
+
+    # Multi-lane run_packed parity against single-lane draft
+    srv2 = Hy4FlashServing(eng, 256)
+    head2 = DFlyHead(srv2)
+    ids2 = tokens(26, 13)
+    lg2 = srv2.forward(torch.tensor(ids2), start=0)
+    anc2, th2 = int(lg2[0, 0].argmax()), srv2.last_streams()
+    solo2_toks, solo2_probs = head2.draft(anc2, th2, srv2.st)
+    head.stage(anchor, th, srv.st)
+    head2.stage(anc2, th2, srv2.st)
+    DFlyHead.run_packed([head, head2])
+    assert head.buf["tok"].tolist() == got_toks and head2.buf["tok"].tolist() == solo2_toks
+    p_err2 = max(abs(a_ - b_) for r1, r2 in zip(head2.buf["prob"].tolist(), solo2_probs) for a_, b_ in zip(r1, r2))
+    assert p_err2 < 2e-5, p_err2
+
+    # Speculative greedy matches plain greedy token-for-token
+    plain_s = Hy4FlashServing(eng, 256)
+    lg_p = plain_s.forward(torch.tensor(ids[:20]), start=0)
+    want_seq = []
+    for step in range(16):
+        tk = int(lg_p[0, 0].argmax())
+        want_seq.append(tk)
+        lg_p = plain_s.forward(torch.tensor([tk]), start=20 + step)
+    srv.kv.length = 0
+    lg_d = srv.forward(torch.tensor(ids[:20]), start=0)
+    nxt, out_seq = int(lg_d[0, 0].argmax()), []
+    while len(out_seq) < 16:
+        head.launch(srv.last_streams(), [nxt])
+        dtok, _ = head.read()
+        blk = [nxt] + [t[0] for t in dtok]
+        srv.forward_tree(torch.tensor(blk), list(range(-1, len(blk) - 1)), start=srv.kv.length)
+        picks = srv.picks.tolist()
+        n = 1
+        while n < len(blk) and blk[n] == picks[n - 1]:
+            n += 1
+        srv.commit_tree(list(range(n)))
+        out_seq += blk[:n]
+        nxt = picks[n - 1]
+    assert out_seq[:16] == want_seq, (out_seq, want_seq)
+    return f"DFly2.1 fuse012 + LC: h_err={h_err:.1e}, p_err={p_err:.1e}, packed & 16-tok greedy exact"
+
+
 if __name__ == "__main__":
     fails = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

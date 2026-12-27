@@ -486,28 +486,46 @@ void hy4_dfly_flash_mla(torch::Tensor qa, torch::Tensor qr, torch::Tensor own,
     const at::cuda::OptionalCUDAGuard guard(qa.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
     const int H = (int)qa.size(1);
-    TORCH_CHECK(H == 32 && Q == 6 && (n_ctx % 32 == 0) && qa.size(0) == B * Q, "dfly_flash_mla shapes");
+    TORCH_CHECK(H == 32 && (Q == 6 || Q == 7) && (n_ctx % 32 == 0) && qa.size(0) == B * Q, "dfly_flash_mla shapes");
     constexpr int SPLITS = 8;  // B-invariant split count (64 CTAs at B=1, 512 at B=8 -> 0-bit B-invariance!)
     auto opts_f = qa.options().dtype(torch::kFloat);
     torch::Tensor p_acc = torch::empty({SPLITS, B * Q, H, 512}, opts_f);
     torch::Tensor p_m   = torch::empty({SPLITS, B * Q, H}, opts_f);
     torch::Tensor p_l   = torch::empty({SPLITS, B * Q, H}, opts_f);
     constexpr size_t smem = (size_t)(32 * 64 + 32 * 8) * 16 + (size_t)(2 * 32 * 32) * 4 + 1024;  // 46,080 B
-    auto kern = hy4_dfly_flash_split_kernel<6, 4, true>;
-    static bool attr_s6 = false;
-    if (!attr_s6) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
-        cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        attr_s6 = true;
+    if (Q == 6) {
+        auto kern = hy4_dfly_flash_split_kernel<6, 4, true>;
+        static bool attr_s6 = false;
+        if (!attr_s6) {
+            cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
+            cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            attr_s6 = true;
+        }
+        hy4_launch_plain(kern, dim3(SPLITS, (int)B, H / 4), dim3(256), smem, st,
+            (const __nv_bfloat16*)qa.data_ptr(), qa.stride(0), qa.stride(1),
+            (const __nv_bfloat16*)qr.data_ptr(), qr.stride(0), qr.stride(1),
+            (const __nv_bfloat16*)own.data_ptr(), own.stride(0), own.stride(1),
+            (const int64_t*)lat_ptrs.data_ptr(), (const int64_t*)pq_ptrs.data_ptr(),
+            (const int64_t*)pok_ptrs.data_ptr(), (const int64_t*)lt.data_ptr(), (const int64_t*)caps.data_ptr(),
+            (float*)p_acc.data_ptr(), (float*)p_m.data_ptr(), (float*)p_l.data_ptr(),
+            (int)B, H, (int)n_ctx, SPLITS, (float)scale);
+    } else {
+        auto kern = hy4_dfly_flash_split_kernel<7, 4, true>;
+        static bool attr_s7 = false;
+        if (!attr_s7) {
+            cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
+            cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            attr_s7 = true;
+        }
+        hy4_launch_plain(kern, dim3(SPLITS, (int)B, H / 4), dim3(256), smem, st,
+            (const __nv_bfloat16*)qa.data_ptr(), qa.stride(0), qa.stride(1),
+            (const __nv_bfloat16*)qr.data_ptr(), qr.stride(0), qr.stride(1),
+            (const __nv_bfloat16*)own.data_ptr(), own.stride(0), own.stride(1),
+            (const int64_t*)lat_ptrs.data_ptr(), (const int64_t*)pq_ptrs.data_ptr(),
+            (const int64_t*)pok_ptrs.data_ptr(), (const int64_t*)lt.data_ptr(), (const int64_t*)caps.data_ptr(),
+            (float*)p_acc.data_ptr(), (float*)p_m.data_ptr(), (float*)p_l.data_ptr(),
+            (int)B, H, (int)n_ctx, SPLITS, (float)scale);
     }
-    hy4_launch_plain(kern, dim3(SPLITS, (int)B, H / 4), dim3(256), smem, st,
-        (const __nv_bfloat16*)qa.data_ptr(), qa.stride(0), qa.stride(1),
-        (const __nv_bfloat16*)qr.data_ptr(), qr.stride(0), qr.stride(1),
-        (const __nv_bfloat16*)own.data_ptr(), own.stride(0), own.stride(1),
-        (const int64_t*)lat_ptrs.data_ptr(), (const int64_t*)pq_ptrs.data_ptr(),
-        (const int64_t*)pok_ptrs.data_ptr(), (const int64_t*)lt.data_ptr(), (const int64_t*)caps.data_ptr(),
-        (float*)p_acc.data_ptr(), (float*)p_m.data_ptr(), (float*)p_l.data_ptr(),
-        (int)B, H, (int)n_ctx, SPLITS, (float)scale);
     const bool fuse = suh.has_value() && suh->numel() == 512;
     const __half* suh_p = fuse ? (const __half*)suh->data_ptr() : nullptr;
     if (fuse) {

@@ -107,6 +107,11 @@
    "MEM_PEAK_GIB": "92",
    "QSE_ENGINE_ALLOC_CONF": "<unset>"
   },
+  "hy41-3.56": {
+   "MEM_CEILING_GIB": "79",
+   "MEM_PEAK_GIB": "81",
+   "QSE_ENGINE_ALLOC_CONF": "expandable_segments:True"
+  },
   "inkling2-mini-derisked-nvfp4": {
    "MEM_CEILING_GIB": "64",
    "MEM_PEAK_GIB": "72",
