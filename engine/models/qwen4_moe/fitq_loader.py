@@ -1,15 +1,15 @@
-"""FITQ 1.0 reader and GPU decoder for Qwen4-MoE checkpoints.
+"""FITQ 1.0/2.0 reader and decoder for Qwen4-MoE checkpoints.
 
-The engine's other loaders read Hugging Face / ModelOpt / FP8 safetensors.  This module reads a
-single-file `model.fitq` pack, verifies the container header and decodes its tensors on the load
-device into the same canonical tensors the existing packing code consumes.  The numeric reference is
-the FITQ 1.0 format specification (``FORMAT.md``): split-trellis rings, per-row scales, Hadamard
-rotations and sign vectors are reconstructed in the original basis before packing.
+The engine's other loaders read Hugging Face / ModelOpt / FP8 safetensors. This module reads either
+a legacy single-file `model.fitq` pack (FITQ 1.0) or a `fitq_manifest.json` + sharded safetensors
+folder (FITQ 2.0), validates container and shard bounds, and decodes tensors into the canonical
+weights consumed by `engine/models/qwen4_moe/names.py`. Split-trellis rings, per-row scales,
+Hadamard rotations, and sign vectors are reconstructed in the original basis before packing.
 
-The PLE n-gram table stays in its stored ``int8row`` form: one signed byte and one fp16 row scale
-per row.  ``FitqInt8RowTable`` gathers and scales rows on the device, so the 20.5 B-value table is
-never expanded to BF16.  Expert banks can be re-packed into the engine's native MXFP8/NVFP4 banks
-through the existing ``QWEN4_EXPERTS_FMT`` path.
+PLE n-gram tables remain compact: FITQ 2.0 `exact` shards are served host-mapped via
+`ShardedSafetensorsNGramTable` (read-only mmap or pread+CLOCK), and `int8row` tables stay in
+`FitqInt8RowTable` (uint8 codes + fp16 row scales). Routed experts are packed via the standard
+`QWEN4_EXPERTS_FMT` path (defaulting to MXFP8 when `auto`).
 """
 
 from __future__ import annotations
@@ -20,13 +20,11 @@ import mmap
 import os
 import struct
 import time
-from typing import Iterable
 
 import numpy as np
 import torch
 
 _FORMAT_MAGIC = b"FITQ"
-_HEADER_VERSION = 1
 
 # Format §6: name -> (V, L, kS, W, centre256, split, kS_c, f_bits, is_q2, sc, delta)
 _CODE_TYPES = {
@@ -161,7 +159,7 @@ class FitqPack:
             raise FitqFormatError(f"{name!r}.{part}: extent outside file")
         return self.payload0 + off, nbytes
 
-    def part_numpy(self, name: str, part: str, dtype: str, count: int | None = None) -> np.ndarray:
+    def part_numpy(self, name: str, part: str, dtype: str, count: int | None = None, *, copy: bool = True) -> np.ndarray:
         abs_off, nbytes = self._part(name, part)
         itemsize = np.dtype(dtype).itemsize
         if nbytes % itemsize:
@@ -170,16 +168,11 @@ class FitqPack:
         if count is not None and count != n:
             raise FitqFormatError(f"{name!r}.{part}: expected {count} elements, found {n}")
         arr = np.frombuffer(self._mm, dtype=dtype, count=n, offset=abs_off)
+        if not copy or arr.flags.writeable:
+            return arr
         # CUDA .to() on a read-only mmap-backed array can fault on GB10 (observed with plain8);
         # a writable copy keeps every numpy -> Torch transfer safe.
-        return arr if arr.flags.writeable else arr.copy()
-
-    def part_tensor(self, name: str, part: str, dtype: torch.dtype, device, shape=None) -> torch.Tensor:
-        arr = self.part_numpy(name, part, _TORCH_NP_DTYPES[dtype])
-        t = torch.from_numpy(arr).to(device=device)
-        if shape is not None:
-            t = t.reshape(shape)
-        return t
+        return arr.copy()
 
     def sign_bits(self, name: str) -> np.ndarray:
         cached = self._sign_cache.get(name)
@@ -189,7 +182,12 @@ class FitqPack:
         if rec is None or rec.get("kind") != "signs":
             raise FitqFormatError(f"{name!r} is not a FITQ signs record")
         n = int(rec["n"])
-        words = self.part_numpy(name, "bits", "<u4")
+        if n < 0:
+            raise FitqFormatError(f"{name!r}: negative sign length {n}")
+        need_words = (n + 31) // 32
+        words = self.part_numpy(name, "bits", "<u4", copy=False)
+        if words.size < need_words:
+            raise FitqFormatError(f"{name!r}: expected at least {need_words} sign words, found {words.size}")
         idx = np.arange(n, dtype=np.int64)
         bits = ((words[idx >> 5] >> (idx & 31)) & np.uint32(1)).astype(np.uint8)
         self._sign_cache[name] = bits
@@ -249,9 +247,15 @@ class Fitq2Pack:
         self.records = hdr["tensors"]
         self._fds: list[int] = []
         self._mms: list[mmap.mmap] = []
+        self._shard_paths: list[str] = []
         self._locs: dict[tuple[int, str], tuple[int, int]] = {}
         self._sign_cache: dict[str, np.ndarray] = {}
         root_real = os.path.realpath(path)
+        hf_blobs_real = (
+            os.path.realpath(os.path.join(root_real, "..", "..", "blobs"))
+            if os.path.basename(os.path.dirname(root_real)) == "snapshots"
+            else None
+        )
         try:
             for si, sh in enumerate(shards):
                 rel = str(sh["file"])
@@ -259,8 +263,16 @@ class Fitq2Pack:
                     raise FitqFormatError(f"{man}: meta.shards[{si}].file {rel!r} escapes model folder")
                 fn = os.path.join(path, rel)
                 fn_real = os.path.realpath(fn)
-                if os.path.commonpath([root_real, fn_real]) != root_real or fn_real == root_real:
+                in_root = os.path.commonpath([root_real, fn_real]) == root_real and fn_real != root_real
+                in_hf_blobs = (
+                    hf_blobs_real is not None
+                    and os.path.islink(fn)
+                    and os.path.commonpath([hf_blobs_real, fn_real]) == hf_blobs_real
+                    and fn_real != hf_blobs_real
+                )
+                if not (in_root or in_hf_blobs):
                     raise FitqFormatError(f"{man}: meta.shards[{si}].file {rel!r} escapes model folder")
+                self._shard_paths.append(fn_real)
                 fd = os.open(fn_real, os.O_RDONLY)
                 self._fds.append(fd)
                 mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
@@ -312,7 +324,7 @@ class Fitq2Pack:
         except Exception:
             pass
 
-    def part_numpy(self, name: str, part: str, dtype: str, count: int | None = None) -> np.ndarray:
+    def part_numpy(self, name: str, part: str, dtype: str, count: int | None = None, *, copy: bool = True) -> np.ndarray:
         rec = self.records.get(name)
         if rec is None:
             raise FitqFormatError(f"missing FITQ tensor {name!r}")
@@ -331,7 +343,7 @@ class Fitq2Pack:
         if count is not None and count != n:
             raise FitqFormatError(f"{name!r}.{part}: expected {count} elements, found {n}")
         arr = np.frombuffer(self._mms[si], dtype=dtype, count=n, offset=abs_off)
-        return arr if arr.flags.writeable else arr.copy()
+        return arr if (not copy or arr.flags.writeable) else arr.copy()
 
     def sign_bits(self, name: str) -> np.ndarray:
         cached = self._sign_cache.get(name)
@@ -341,7 +353,12 @@ class Fitq2Pack:
         if rec is None or rec.get("kind") != "signs":
             raise FitqFormatError(f"{name!r} is not a FITQ signs record")
         n = int(rec["n"])
-        words = self.part_numpy(name, "bits", "<u4")
+        if n < 0:
+            raise FitqFormatError(f"{name!r}: negative sign length {n}")
+        need_words = (n + 31) // 32
+        words = self.part_numpy(name, "bits", "<u4", copy=False)
+        if words.size < need_words:
+            raise FitqFormatError(f"{name!r}: expected at least {need_words} sign words, found {words.size}")
         idx = np.arange(n, dtype=np.int64)
         bits = ((words[idx >> 5] >> (idx & 31)) & np.uint32(1)).astype(np.uint8)
         self._sign_cache[name] = bits
@@ -355,18 +372,6 @@ class Fitq2Pack:
             raise FitqFormatError(f"{name!r}: sign vector length {bits.size} != {n}")
         t = torch.from_numpy(bits).to(device=device)
         return torch.where(t.bool(), -1.0, 1.0).float()
-
-
-_TORCH_NP_DTYPES = {
-    torch.uint8: "u1",
-    torch.int8: "i1",
-    torch.int16: "<i2",
-    torch.int32: "<i4",
-    torch.int64: "<i8",
-    torch.float16: "<f2",
-    torch.float32: "<f4",
-    torch.float64: "<f8",
-}
 
 
 def _code_cfg(code: str) -> dict:
@@ -383,6 +388,8 @@ def _windows(words: torch.Tensor, ns: int, kS: int, L: int) -> torch.Tensor:
     `ns * kS` bits and is circular.
     """
     B = ns * kS
+    if B % 32 != 0:
+        raise FitqFormatError(f"tail-biting window stream length {B} must be a multiple of 32 bits")
     dev = words.device
     t = torch.arange(ns, device=dev, dtype=torch.int64)
     s0 = torch.remainder((t + 1) * kS - L, B)
@@ -445,11 +452,11 @@ def _v2_word_counts(ns: int, ct: dict) -> tuple[int, int]:
     elif fb == 1:
         wf = (ns + 7) // 8
     elif fb == 2:
-        wf = ns // 4
+        wf = (ns + 3) // 4
     elif fb == 3:
         wf = (3 * ns + 7) // 8
     elif fb == 4:
-        wf = ns // 2
+        wf = (ns + 1) // 2
     else:
         raise FitqFormatError(f"unsupported f_bits {fb}")
     return wc, wf
@@ -548,6 +555,8 @@ def _fwht(x: torch.Tensor, block: int) -> torch.Tensor:
     """Block-wise Sylvester Hadamard (normalised by 1/sqrt(block)) on the last dimension."""
     if block <= 1:
         return x
+    if (block & (block - 1)) != 0:
+        raise FitqFormatError(f"Hadamard block {block} must be a power of two")
     n = int(x.shape[-1])
     if n % block:
         raise FitqFormatError(f"Hadamard block {block} does not divide {n}")
@@ -576,6 +585,8 @@ def unrotate(
         x = _fwht(x, rot_in)
         if sign_in is not None:
             x = x * sign_in
+    elif sign_in is not None:
+        x = x * sign_in
     if rot_out > 1:
         xt = x.transpose(-1, -2)
         xt = _fwht(xt, rot_out)
@@ -607,7 +618,7 @@ def _group_key(rec: dict) -> tuple:
 
 
 def decode_matrix_group(
-    pack: FitqPack,
+    pack: FitqPack | Fitq2Pack,
     entries: list[tuple[str, dict]],
     device,
     dtype: torch.dtype = torch.bfloat16,
@@ -624,41 +635,44 @@ def decode_matrix_group(
     if len(shape) != 2:
         raise FitqFormatError(f"{name0!r}: matrix shape {shape}")
     R, d = int(shape[0]), int(shape[1])
+    if R <= 0 or d <= 0:
+        raise FitqFormatError(f"{name0!r}: non-positive matrix shape {shape}")
     B = len(entries)
     dev = device
 
     v2 = getattr(pack, "version", 1) == 2
     srow_fmt = "<f4" if v2 else "<f2"
+    if kind == "exact":
+        return torch.stack([decode_exact(pack, name, dev).to(dtype) for name, _ in entries], dim=0).contiguous()
     if kind == "packed":
         ct = _code_cfg(code)
-        tiles = (R // 16) * (d // 16)
         if R % 16 or d % 16:
             raise FitqFormatError(f"{name0!r}: packed shape {shape} not 16-aligned")
-        words = torch.empty((B, tiles, int(ct["W"])), dtype=torch.int32, device=dev)
+        tiles = (R // 16) * (d // 16)
+        w_words = int(ct["W"])
+        host_words = np.empty((B, tiles, w_words), dtype=np.int32)
+        host_srow = np.empty((B, R), dtype=np.float32)
         for i, (name, rec) in enumerate(entries):
-            arr = pack.part_numpy(name, "streams", "<u4", count=tiles * int(ct["W"]))
-            if v2:
-                # FITQ 2.0 stores input-major [K/16, N/16, W]; Tandem's tile decoder
-                # consumes [N/16, K/16, W].
-                arr = np.ascontiguousarray(
-                    np.asarray(arr).reshape(d // 16, R // 16, int(ct["W"])).transpose(1, 0, 2)
-                )
-            words[i].copy_(torch.from_numpy(arr.reshape(tiles, int(ct["W"]))).to(dev))
-        q = decode_rings(words.reshape(B * tiles, int(ct["W"])), 256, code)
+            arr = pack.part_numpy(name, "streams", "<u4", count=tiles * w_words, copy=False)
+            host_words[i] = arr.view(np.int32).reshape(tiles, w_words)
+            host_srow[i] = pack.part_numpy(name, "s_row", srow_fmt, count=R, copy=False)
+        words = torch.from_numpy(host_words).to(dev)
+        if v2:
+            # FITQ 2.0 stores input-major [K/16, N/16, W]; Tandem's tile decoder
+            # consumes [N/16, K/16, W].
+            words = words.reshape(B, d // 16, R // 16, w_words).permute(0, 2, 1, 3).reshape(B, tiles, w_words)
+        q = decode_rings(words.reshape(B * tiles, w_words), 256, code)
         q = q.reshape(B, R // 16, d // 16, 16, 16).permute(0, 1, 3, 2, 4).reshape(B, R, d)
-        srow = torch.empty((B, R), dtype=torch.float32, device=dev)
-        for i, (name, rec) in enumerate(entries):
-            arr = pack.part_numpy(name, "s_row", srow_fmt, count=R)
-            srow[i].copy_(torch.from_numpy(arr).float().to(dev))
+        srow = torch.from_numpy(host_srow).to(dev)
         w_rot = ((q.float() - float(ct["c256"]) / 256.0) * unit) * srow.unsqueeze(-1)
     elif kind == "plain8":
-        q = torch.empty((B, R, d), dtype=torch.uint8, device=dev)
-        srow = torch.empty((B, R), dtype=torch.float32, device=dev)
+        host_q = np.empty((B, R, d), dtype=np.uint8)
+        host_srow = np.empty((B, R), dtype=np.float32)
         for i, (name, rec) in enumerate(entries):
-            arr = pack.part_numpy(name, "u8", "u1", count=R * d)
-            q[i].copy_(torch.from_numpy(arr.reshape(R, d)).to(dev))
-            arr = pack.part_numpy(name, "s_row", srow_fmt, count=R)
-            srow[i].copy_(torch.from_numpy(arr).float().to(dev))
+            host_q[i] = pack.part_numpy(name, "u8", "u1", count=R * d, copy=False).reshape(R, d)
+            host_srow[i] = pack.part_numpy(name, "s_row", srow_fmt, count=R, copy=False)
+        q = torch.from_numpy(host_q).to(dev)
+        srow = torch.from_numpy(host_srow).to(dev)
         w_rot = srow.unsqueeze(-1) * (q.float() - 128.0)
     else:
         raise FitqFormatError(f"unsupported matrix kind {kind!r} for {name0!r}")
@@ -668,9 +682,9 @@ def decode_matrix_group(
     if rot_out > 1:
         out_words = np.empty((B, max(1, (R + 31) // 32)), dtype=np.uint32)
         for i, (name, rec) in enumerate(entries):
-            w = pack.part_numpy(name, "out_signs", "<u4", count=out_words.shape[1])
+            w = pack.part_numpy(name, "out_signs", "<u4", count=out_words.shape[1], copy=False)
             out_words[i] = w
-        out_bits = torch.from_numpy(out_words).to(dev)
+        out_bits = torch.from_numpy(out_words.view(np.int32)).to(dev)
         sign_out = _signs_from_bits(out_bits, R)
 
     # Input signs: a record can share a sign vector with its group; load per record when needed.
@@ -695,30 +709,33 @@ def decode_matrix_group(
     return w.to(dtype).contiguous()
 
 
-def decode_exact(pack: FitqPack, name: str, device) -> torch.Tensor:
+def decode_exact(pack: FitqPack | Fitq2Pack, name: str, device) -> torch.Tensor:
     rec = pack.records[name]
     if rec["kind"] != "exact":
         raise FitqFormatError(f"{name!r}: not an exact record")
     dtype_name = rec.get("dtype")
     shape = tuple(int(x) for x in rec["shape"])
+    if any(dim < 0 for dim in shape):
+        raise FitqFormatError(f"{name!r}: invalid exact shape {shape}")
+    expected_n = math.prod(shape) if shape else 1
     if dtype_name == "BF16":
-        arr = pack.part_numpy(name, "data", "<u2")
+        arr = pack.part_numpy(name, "data", "<u2", count=expected_n)
         t = torch.from_numpy(arr).view(torch.bfloat16).to(device=device)
     elif dtype_name == "F16":
-        t = torch.from_numpy(pack.part_numpy(name, "data", "<f2")).to(device=device)
+        t = torch.from_numpy(pack.part_numpy(name, "data", "<f2", count=expected_n)).to(device=device)
     elif dtype_name == "F32":
-        t = torch.from_numpy(pack.part_numpy(name, "data", "<f4")).to(device=device)
+        t = torch.from_numpy(pack.part_numpy(name, "data", "<f4", count=expected_n)).to(device=device)
     elif dtype_name == "F64":
-        t = torch.from_numpy(pack.part_numpy(name, "data", "<f8")).to(device=device)
+        t = torch.from_numpy(pack.part_numpy(name, "data", "<f8", count=expected_n)).to(device=device)
     elif dtype_name in ("I64", "U64", "I32", "U32", "I16", "U16", "I8", "U8", "BOOL"):
-        arr = pack.part_numpy(name, "data", _EXACT_NUMPY_DTYPES[dtype_name])
+        arr = pack.part_numpy(name, "data", _EXACT_NUMPY_DTYPES[dtype_name], count=expected_n)
         if dtype_name == "BOOL":
             t = torch.from_numpy(arr.astype(np.bool_)).to(device=device)
         else:
             t = torch.from_numpy(arr).to(device=device)
     elif dtype_name in ("F8_E4M3", "F8_E5M2"):
-        # Raw FP8 bytes; only used for informational/vision records.  Keep as uint8 bytes.
-        t = torch.from_numpy(pack.part_numpy(name, "data", "u1")).to(device=device)
+        # Raw FP8 bytes; only used for informational/vision records. Keep as uint8 bytes.
+        t = torch.from_numpy(pack.part_numpy(name, "data", "u1", count=expected_n)).to(device=device)
     else:
         raise FitqFormatError(f"{name!r}: unsupported exact dtype {dtype_name!r}")
     return t.reshape(shape).contiguous()
@@ -766,16 +783,32 @@ class FitqInt8RowTable:
         pass
 
 
+def _canonical_record_name(name: str) -> str | None:
+    if name.startswith(("model.visual.", "visual.", "vision_tower.", "audio.", "model.audio.")):
+        return None
+    if name.startswith("model.language_model."):
+        return name[len("model.language_model."):]
+    if name.startswith("model."):
+        return name[len("model."):]
+    if name.startswith("MTP."):
+        return "mtp." + name[len("MTP."):]
+    return name
+
+
 def _load_ple_table(pack: FitqPack | Fitq2Pack, layer: int, device):
     from engine.models.qwen4_moe.ple import InMemoryNGramTable, ShardedSafetensorsNGramTable
     from engine.settings import SETTINGS as _S
 
-    prefix = f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding."
+    canon_prefix = f"layers.{layer}.ple.ple_embedding.ngram_embedding."
     shards: dict[int, str] = {}
     for name in pack.records:
-        if not name.startswith(prefix + "shard_") or not name.endswith(".weight"):
+        cname = _canonical_record_name(name)
+        if cname is None or not cname.startswith(canon_prefix + "shard_") or not cname.endswith(".weight"):
             continue
-        sid = int(name[len(prefix + "shard_"):-len(".weight")])
+        try:
+            sid = int(cname[len(canon_prefix + "shard_"):-len(".weight")])
+        except ValueError as e:
+            raise FitqFormatError(f"{name!r}: invalid PLE shard id") from e
         shards[sid] = name
     if not shards:
         raise FitqFormatError(f"no PLE table shards for layer {layer}")
@@ -786,15 +819,16 @@ def _load_ple_table(pack: FitqPack | Fitq2Pack, layer: int, device):
     kind = next(iter(kinds))
     if kind == "exact":
         if isinstance(pack, Fitq2Pack):
-            meta_shards = pack.meta["shards"]
             st_shards: list[tuple[str, str]] = []
             for name in ordered:
                 rec = pack.records[name]
-                si = int(rec["shard"])
+                si = int(rec.get("shard", -1))
+                if not (0 <= si < len(pack._shard_paths)):
+                    raise FitqFormatError(f"{name!r}: invalid shard index {si}")
                 tkey = rec.get("parts", {}).get("data")
                 if not isinstance(tkey, str):
                     raise FitqFormatError(f"{name!r}: exact FITQ 2.0 PLE shard missing data part")
-                st_shards.append((os.path.join(pack.folder, str(meta_shards[si]["file"])), tkey))
+                st_shards.append((pack._shard_paths[si], tkey))
             ple_mode = (_S.get("QWEN4_PLE_MODE", "warm") or "warm").strip().lower()
             eff_mode = ple_mode if ple_mode in ("warm", "cold") else "warm"
             return ShardedSafetensorsNGramTable(st_shards, weight_scale=None, mode=eff_mode)
@@ -810,26 +844,14 @@ def _load_ple_table(pack: FitqPack | Fitq2Pack, layer: int, device):
     for name in ordered:
         rec = pack.records[name]
         rows, cols = int(rec["shape"][0]), int(rec["shape"][1])
-        if cols != row_dim:
-            raise FitqFormatError(f"{name!r}: inconsistent row width {cols} != {row_dim}")
+        if rows < 0 or cols != row_dim:
+            raise FitqFormatError(f"{name!r}: inconsistent row shape ({rows}, {cols}) vs width {row_dim}")
         arr = pack.part_numpy(name, "u8", "u1", count=rows * cols)
         u8[at:at + rows].copy_(torch.from_numpy(arr.reshape(rows, cols)).to(device))
         arr = pack.part_numpy(name, "scale", "<f2", count=rows)
         scale[at:at + rows].copy_(torch.from_numpy(arr).to(device))
         at += rows
     return FitqInt8RowTable(u8, scale)
-
-
-def _record_layer(name: str) -> int | None:
-    pre = "model.language_model.layers."
-    if not name.startswith(pre):
-        return None
-    rest = name[len(pre):]
-    head = rest.split(".", 1)[0]
-    try:
-        return int(head)
-    except ValueError:
-        return None
 
 
 def _expert_part_for_prefix(name: str, experts_prefix: str) -> tuple[int, str] | None:
@@ -848,10 +870,6 @@ def _expert_part_for_prefix(name: str, experts_prefix: str) -> tuple[int, str] |
     return e, part
 
 
-def _expert_part(name: str, layer: int) -> tuple[int, str] | None:
-    return _expert_part_for_prefix(name, f"model.language_model.layers.{layer}.mlp.experts.")
-
-
 def _decode_expert_groups(
     pack: FitqPack | Fitq2Pack,
     expert_groups: dict[tuple, list[tuple[int, str, dict]]],
@@ -865,16 +883,21 @@ def _decode_expert_groups(
         if not sel_keys:
             continue
         shape = None
-        total_e = 0
+        seen: set[int] = set()
         for k in sel_keys:
             rec0 = expert_groups[k][0][2]
             shp = tuple(int(x) for x in rec0["shape"])
             shape = shp if shape is None else shape
             if shp != shape:
                 raise FitqFormatError(f"{label} {part}: inconsistent expert shapes {shp} vs {shape}")
-            total_e += len(expert_groups[k])
-        if total_e != num_experts:
-            raise FitqFormatError(f"{label} {part}: found {total_e} experts, expected {num_experts}")
+            for e, n, _ in expert_groups[k]:
+                if not (0 <= e < num_experts):
+                    raise FitqFormatError(f"{label} {part}: expert id {e} out of range 0..{num_experts - 1} ({n!r})")
+                if e in seen:
+                    raise FitqFormatError(f"{label} {part}: duplicate expert id {e} ({n!r})")
+                seen.add(e)
+        if len(seen) != num_experts:
+            raise FitqFormatError(f"{label} {part}: found {len(seen)} unique experts, expected {num_experts}")
         out = torch.empty((num_experts,) + shape, dtype=torch.bfloat16, device=dev)
         for k in sorted(sel_keys, key=lambda x: str(x)):
             entries = expert_groups[k]
@@ -907,7 +930,7 @@ def load_fitq(
     """Load a FITQ folder into TandemEngine's canonical `LoadedQwen4Moe` (see `names.load`)."""
     # Imports are local so `names.py` can lazily import this module without a cycle.
     from engine.models.qwen4_moe import names as N
-    from engine.models.qwen4_moe.ple import NGramHash
+    from engine.models.qwen4_moe.ple import NGramHash, ShardedSafetensorsNGramTable
     from engine.settings import SETTINGS as _S
 
     if t0 is None:
@@ -917,7 +940,7 @@ def load_fitq(
     experts_fmt = (_S.get("QWEN4_EXPERTS_FMT", "auto") if experts_fmt is None else experts_fmt) or "auto"
     experts_fmt = experts_fmt.strip().lower()
     if experts_fmt == "auto":
-        # BF16 experts are ~64 GiB for this model and do not fit the serving profile.  MXFP8 is the
+        # BF16 experts are ~64 GiB for this model and do not fit the serving profile. MXFP8 is the
         # closest 8-bit representation to the FITQ t6 body; callers can override with nvfp4/bf16.
         experts_fmt = "mxfp8"
     if hc_int8 is None:
@@ -941,59 +964,72 @@ def load_fitq(
         raise FitqFormatError(f"unsupported record kind {kind!r} for {name!r}")
 
     try:
-        # Non-layer text tensors (embedding, final mixer, head).  Vision stays undecoded; MTP is
-        # decoded below into `mtp` / `mtp_experts` when present.
-        for name, rec in pack.records.items():
-            if rec["kind"] == "signs":
-                continue
-            if name.startswith(("model.visual.", "visual.", "vision_tower.", "mtp.", "MTP.")):
-                continue
-            if name.startswith("model.language_model.layers."):
-                continue
-            if name == "model.language_model.embed_tokens.weight":
-                W["embed_tokens.weight"] = decode_one(name, rec)
-            elif name == "lm_head.weight":
-                W["lm_head.weight"] = decode_one(name, rec)
-            elif name.startswith("model.language_model.hyper_connection_mixer."):
-                key = name[len("model.language_model."):]
-                W[key] = decode_one(name, rec)
-            elif name.startswith("model.language_model."):
-                key = name[len("model.language_model."):]
-                W[key] = decode_one(name, rec)
+        # Bucket all records in a single O(N) pass before decoding layer by layer.
+        non_layer_records: list[tuple[str, str, dict]] = []
+        layer_records: list[list[tuple[str, str, dict]]] = [[] for _ in range(cfg.num_hidden_layers)]
+        layer_expert_groups: list[dict[tuple, list[tuple[int, str, dict]]]] = [
+            {} for _ in range(cfg.num_hidden_layers)
+        ]
+        mtp_records: list[tuple[str, str, dict]] = []
+        mtp_expert_groups: dict[tuple, list[tuple[int, str, dict]]] = {}
+        ple_stored_records: dict[int, dict[str, str]] = {}
 
-        # Decode and pack one decoder layer at a time.  Experts are decoded in groups of identical
-        # code/shape/rotation, then placed into the 3D gate_up_proj/down_proj tensors the existing
-        # `_pack_experts` path already consumes.
-        for li in range(cfg.num_hidden_layers):
-            layer_pre = f"model.language_model.layers.{li}."
-            layer_records: list[tuple[str, dict]] = []
-            expert_groups: dict[tuple, list[tuple[int, str, dict]]] = {}
-            for name, rec in pack.records.items():
-                if not name.startswith(layer_pre):
-                    continue
-                if rec["kind"] == "signs":
-                    continue
-                ep = _expert_part(name, li)
+        for name, rec in pack.records.items():
+            if rec.get("kind") == "signs":
+                continue
+            cname = _canonical_record_name(name)
+            if cname is None:
+                continue
+            if cname.startswith("mtp."):
+                ep = _expert_part_for_prefix(cname, "mtp.layers.0.mlp.experts.")
                 if ep is not None:
                     e, part = ep
                     key = (part,) + _group_key(rec)
-                    expert_groups.setdefault(key, []).append((e, name, rec))
+                    mtp_expert_groups.setdefault(key, []).append((e, name, rec))
+                else:
+                    mtp_records.append((cname[len("mtp."):], name, rec))
+                continue
+            if cname.startswith("layers."):
+                parts = cname.split(".", 2)
+                try:
+                    li = int(parts[1])
+                except (IndexError, ValueError):
                     continue
-                # Table shards and their exact constants are handled below by the PLE path.
-                if ".ple.ple_embedding.ngram_embedding." in name or ".ple.ple_embedding.layer_multipliers" in name \
-                        or ".ple.ple_embedding.ngram_heads_" in name:
+                if not (0 <= li < cfg.num_hidden_layers):
                     continue
-                layer_records.append((name, rec))
+                ep = _expert_part_for_prefix(cname, f"layers.{li}.mlp.experts.")
+                if ep is not None:
+                    e, part = ep
+                    key = (part,) + _group_key(rec)
+                    layer_expert_groups[li].setdefault(key, []).append((e, name, rec))
+                    continue
+                if ".ple.ple_embedding.ngram_embedding." in cname:
+                    continue
+                matched_ple_buf = False
+                for leaf in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
+                    if cname == f"layers.{li}.ple.ple_embedding.{leaf}":
+                        ple_stored_records.setdefault(li, {})[leaf] = name
+                        matched_ple_buf = True
+                        break
+                if matched_ple_buf:
+                    continue
+                layer_records[li].append((cname, name, rec))
+                continue
+            non_layer_records.append((cname, name, rec))
 
-            # Dense/exact layer tensors.
-            for name, rec in layer_records:
-                key = "layers." + name[len(f"model.language_model.layers."):]
-                W[key] = decode_one(name, rec)
+        # Non-layer text tensors (embedding, final mixer, head).
+        for cname, name, rec in non_layer_records:
+            W[cname] = decode_one(name, rec)
 
-            # Routed experts: each group decodes in chunks of 32 records into a contiguous [E, ...]
-            # bf16 tensor.  Every expert must appear once per part.
-            if expert_groups:
-                dec = _decode_expert_groups(pack, expert_groups, cfg.num_experts, f"layer {li}", dev)
+        # Decode and pack one decoder layer at a time. Experts are decoded in groups of identical
+        # code/shape/rotation, then placed into the 3D gate_up_proj/down_proj tensors the existing
+        # `_pack_experts` path already consumes.
+        for li in range(cfg.num_hidden_layers):
+            for cname, name, rec in layer_records[li]:
+                W[cname] = decode_one(name, rec)
+
+            if layer_expert_groups[li]:
+                dec = _decode_expert_groups(pack, layer_expert_groups[li], cfg.num_experts, f"layer {li}", dev)
                 if "gate_up" in dec:
                     W[f"layers.{li}.mlp.experts.gate_up_proj"] = dec["gate_up"]
                 if "down" in dec:
@@ -1013,17 +1049,8 @@ def load_fitq(
         # pack identically to `names.py` so `--drafter mtp` runs real MTP drafting on FITQ packs.
         mtp_raw: dict = {}
         mtp_experts: dict[int, object] = {}
-        mtp_expert_groups: dict[tuple, list[tuple[int, str, dict]]] = {}
-        for name, rec in pack.records.items():
-            if rec["kind"] == "signs" or not name.startswith("mtp."):
-                continue
-            ep = _expert_part_for_prefix(name, "mtp.layers.0.mlp.experts.")
-            if ep is not None:
-                e, part = ep
-                key = (part,) + _group_key(rec)
-                mtp_expert_groups.setdefault(key, []).append((e, name, rec))
-                continue
-            mtp_raw[name[len("mtp."):]] = decode_one(name, rec)
+        for mkey, name, rec in mtp_records:
+            mtp_raw[mkey] = decode_one(name, rec)
         if mtp_expert_groups:
             dec = _decode_expert_groups(pack, mtp_expert_groups, cfg.num_experts, "mtp.layers.0", dev)
             if "gate_up" in dec:
@@ -1041,18 +1068,19 @@ def load_fitq(
 
         # PLE tables and hash constants (one PLE site in the reference Qwen4 layout).
         for li in cfg.ple_zero_layers:
-            prefix = f"model.language_model.layers.{li}.ple.ple_embedding."
-            stored: dict[str, torch.Tensor] = {}
-            for leaf, key in (
-                ("layer_multipliers", "layer_multipliers"),
-                ("ngram_heads_vocab_sizes", "ngram_heads_vocab_sizes"),
-                ("ngram_heads_offsets", "ngram_heads_offsets"),
-            ):
-                rname = prefix + leaf
-                if rname in pack.records:
-                    stored[key] = decode_exact(pack, rname, "cpu")
+            stored: dict[str, torch.Tensor] = {
+                leaf: decode_exact(pack, rname, "cpu")
+                for leaf, rname in ple_stored_records.get(li, {}).items()
+            }
             ple_hashes[li] = NGramHash.from_config(cfg, ple_index=cfg.ple_index(li), stored=stored)
-            ple_tables[li] = _load_ple_table(pack, li, dev)
+            tbl = _load_ple_table(pack, li, dev)
+            ple_tables[li] = tbl
+            if isinstance(tbl, ShardedSafetensorsNGramTable):
+                kinds.add(f"ple-{tbl.kind}-{tbl.mode}")
+            elif isinstance(tbl, FitqInt8RowTable):
+                kinds.add("ple-int8row-dev")
+            else:
+                kinds.add("ple-dev")
             if trace and log:
                 log(f"[fitq] PLE table layer {li} loaded in {time.perf_counter() - t0:.1f}s")
     finally:

@@ -882,6 +882,8 @@ class Qwen4PLEOp(Op):
         }
         if getattr(self.table, "device_resident", False) and hasattr(self.table, "weight"):
             out["ngram_table"] = self.table.weight
+            if hasattr(self.table, "row_scale") and torch.is_tensor(self.table.row_scale):
+                out["ngram_table_scale"] = self.table.row_scale
         if self.kv_proj is not None:
             out.update({f"kv_proj.{k}": v for k, v in self.kv_proj.weights().items()})
         else:
@@ -2685,15 +2687,31 @@ def _head_hook(srv):
     return None, NoHead()
 
 
+def _resolve_model_dir(path: str) -> str:
+    p = os.path.expanduser(str(path))
+    if os.path.isdir(p) and (
+        os.path.isfile(os.path.join(p, "config.json"))
+        or os.path.isfile(os.path.join(p, "fitq_manifest.json"))
+        or os.path.isfile(os.path.join(p, "model.fitq"))
+    ):
+        return p
+    try:
+        from engine.config import resolve_snapshot
+        return resolve_snapshot(p)
+    except (OSError, FileNotFoundError, ValueError):
+        return p
+
+
 def _is_fitq_dir(path: str) -> bool:
-    return os.path.isdir(path) and (
-        os.path.isfile(os.path.join(path, "fitq_manifest.json"))
-        or os.path.isfile(os.path.join(path, "model.fitq"))
+    p = _resolve_model_dir(path)
+    return os.path.isdir(p) and (
+        os.path.isfile(os.path.join(p, "fitq_manifest.json"))
+        or os.path.isfile(os.path.join(p, "model.fitq"))
     )
 
 
 def _fitq_has_host_ple(path: str) -> bool:
-    man = os.path.join(path, "fitq_manifest.json")
+    man = os.path.join(_resolve_model_dir(path), "fitq_manifest.json")
     if not os.path.isfile(man):
         return False
     try:

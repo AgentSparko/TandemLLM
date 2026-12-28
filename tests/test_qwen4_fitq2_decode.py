@@ -201,14 +201,239 @@ def test_pr195_review_guards():
             if outside.exists():
                 outside.unlink()
 
-    # 4. MTP MXFP8 branch uses tools.k_sm121_mma.mxfp8_moe_sm121_decode (never nonexistent tools.k_mxfp8_moe).
+    # 4. MTP NVFP4/MXFP8 branches use tools.k_sm121_mma decode/prefill (never nonexistent tools.k_mxfp8_moe).
     src = inspect.getsource(M.Qwen4MTPHead._moe_step)
     assert "k_mxfp8_moe" not in src
-    assert "tools.k_sm121_mma" in src and "mxfp8_moe_sm121_decode" in src
+    assert "tools.k_sm121_mma" in src and "mxfp8_moe_sm121_decode" in src and "mxfp8_moe_sm121_prefill" in src
+    assert "nvfp4_moe_sm121_decode" in src and "nvfp4_moe_sm121_prefill" in src
     # 5. FITQ 1.0 exact PLE table honors target device instead of hard-coding "cpu".
     ple_src = inspect.getsource(F._load_ple_table)
     assert 'decode_exact(pack, n, "cpu")' not in ple_src
     assert "decode_exact(pack, n, device)" in ple_src
+
+
+def test_fitq2_symlinks_and_bounds_hardening():
+    import os
+    import tempfile
+    from safetensors.torch import save_file
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        # Escaping symlink outside a normal folder must be refused.
+        outside = base / "outside.safetensors"
+        save_file({"x": torch.zeros(2, dtype=torch.bfloat16)}, str(outside))
+        model_dir = base / "local_model"
+        model_dir.mkdir()
+        link = model_dir / "model.safetensors"
+        os.symlink(str(outside), str(link))
+        man = {
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": {"shards": [{"file": "model.safetensors"}]},
+            "tensors": {"x": {"kind": "exact", "dtype": "BF16", "shape": [2], "shard": 0, "parts": {"data": "x"}}},
+        }
+        (model_dir / "fitq_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+        try:
+            F.Fitq2Pack(str(model_dir))
+        except F.FitqFormatError as e:
+            assert "escapes model folder" in str(e), str(e)
+        else:
+            raise AssertionError("expected refusal for escaping symlink")
+
+        # Standard Hugging Face hub cache snapshot symlink (snapshots/<rev>/file -> ../../blobs/<sha>) is accepted.
+        blobs = base / "hub_repo" / "blobs"
+        snap = base / "hub_repo" / "snapshots" / "deadbeef"
+        blobs.mkdir(parents=True)
+        snap.mkdir(parents=True)
+        blob = blobs / "abc123"
+        save_file({"x": torch.tensor([1.5, -2.0], dtype=torch.bfloat16)}, str(blob))
+        os.symlink(os.path.join("..", "..", "blobs", "abc123"), str(snap / "model.safetensors"))
+        (snap / "fitq_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+        pack = F.Fitq2Pack(str(snap))
+        try:
+            got = F.decode_exact(pack, "x", "cpu")
+            assert torch.equal(got, torch.tensor([1.5, -2.0], dtype=torch.bfloat16))
+        finally:
+            pack.close()
+
+        # Invalid shard index in PLE table and duplicate/OOB expert IDs must raise FitqFormatError.
+        good_dir = base / "bounds_model"
+        good_dir.mkdir()
+        save_file({"p": torch.zeros((2, 4), dtype=torch.bfloat16)}, str(good_dir / "model.safetensors"))
+        bad_ple_man = {
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": {"shards": [{"file": "model.safetensors"}]},
+            "tensors": {
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": {
+                    "kind": "exact", "dtype": "BF16", "shape": [2, 4], "shard": -1, "parts": {"data": "p"},
+                },
+            },
+        }
+        (good_dir / "fitq_manifest.json").write_text(json.dumps(bad_ple_man), encoding="utf-8")
+        pack = F.Fitq2Pack(str(good_dir))
+        try:
+            try:
+                F._load_ple_table(pack, 1, "cpu")
+            except F.FitqFormatError as e:
+                assert "invalid shard index" in str(e), str(e)
+            else:
+                raise AssertionError("expected FitqFormatError for shard=-1")
+
+            dup_groups = {
+                ("down", "exact", None, (2, 2), 0.0, 1, 1): [
+                    (0, "e0a", {"kind": "exact", "shape": [2, 2]}),
+                    (0, "e0b", {"kind": "exact", "shape": [2, 2]}),
+                ],
+            }
+            try:
+                F._decode_expert_groups(pack, dup_groups, 2, "layer 0", "cpu")
+            except F.FitqFormatError as e:
+                assert "duplicate expert id" in str(e), str(e)
+            else:
+                raise AssertionError("expected FitqFormatError for duplicate expert id")
+
+            oob_groups = {
+                ("down", "exact", None, (2, 2), 0.0, 1, 1): [
+                    (0, "e0", {"kind": "exact", "shape": [2, 2]}),
+                    (5, "e5", {"kind": "exact", "shape": [2, 2]}),
+                ],
+            }
+            try:
+                F._decode_expert_groups(pack, oob_groups, 2, "layer 0", "cpu")
+            except F.FitqFormatError as e:
+                assert "out of range" in str(e), str(e)
+            else:
+                raise AssertionError("expected FitqFormatError for OOB expert id")
+        finally:
+            pack.close()
+
+    # Non-power-of-two FWHT block raises FitqFormatError; unrotate applies sign_in even when rot_in == 1.
+    try:
+        F._fwht(torch.zeros(2, 6), 6)
+    except F.FitqFormatError:
+        pass
+    else:
+        raise AssertionError("expected FitqFormatError for non-power-of-two FWHT block")
+    w = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+    s_in = torch.tensor([[1.0, -1.0, 1.0, -1.0]])
+    assert torch.equal(F.unrotate(w, s_in, 1, None, 1), w * s_in)
+
+
+def test_fitq2_end_to_end_load_describe_and_mtp_forward():
+    import os
+    import tempfile
+    from safetensors.torch import save_file
+    from engine.methods.passes.runtime import Runtime
+    from engine.models.qwen4_moe import describe as D
+    from engine.models.qwen4_moe import mtp_head as MTP
+    from engine.models.qwen4_moe import names as N
+    from engine.models.qwen4_moe.config import config_from_dict
+    from tests.test_qwen4_moe import _make_tiny_state_dict, _tiny_raw_config
+
+    raw_cfg = _tiny_raw_config(num_layers=4, ple_layer_ids=[2])
+    cfg = config_from_dict(raw_cfg)
+    sd = _make_tiny_state_dict(cfg, seed=19, dtype=torch.bfloat16, fmt="bf16", include_mtp=True)
+
+    st_tensors: dict[str, torch.Tensor] = {}
+    manifest_tensors: dict[str, dict] = {}
+    dtype_tags = {
+        torch.bfloat16: "BF16",
+        torch.float32: "F32",
+        torch.int64: "I64",
+    }
+
+    for k, v in sd.items():
+        if k.endswith(".mlp.experts.gate_up_proj") or k.endswith(".mlp.experts.down_proj"):
+            is_gu = k.endswith(".gate_up_proj")
+            base_p = k[:-len("gate_up_proj")] if is_gu else k[:-len("down_proj")]
+            leaf = "gate_up" if is_gu else "down"
+            for e in range(cfg.num_experts):
+                ek = f"{base_p}{e}.{leaf}"
+                ev = v[e].contiguous()
+                st_tensors[ek] = ev
+                manifest_tensors[ek] = {
+                    "kind": "exact",
+                    "dtype": dtype_tags[ev.dtype],
+                    "shape": list(ev.shape),
+                    "shard": 0,
+                    "parts": {"data": ek},
+                }
+            continue
+        if k.endswith(".ple.ple_embedding.ngram_embedding.weight"):
+            half = v.shape[0] // 2
+            base_p = k[:-len("weight")]
+            for si, part_t in enumerate((v[:half].contiguous(), v[half:].contiguous())):
+                sk = f"{base_p}shard_{si}.weight"
+                st_tensors[sk] = part_t
+                manifest_tensors[sk] = {
+                    "kind": "exact",
+                    "dtype": dtype_tags[part_t.dtype],
+                    "shape": list(part_t.shape),
+                    "shard": 0,
+                    "parts": {"data": sk},
+                }
+            continue
+        cv = v.contiguous()
+        st_tensors[k] = cv
+        manifest_tensors[k] = {
+            "kind": "exact",
+            "dtype": dtype_tags[cv.dtype],
+            "shape": list(cv.shape),
+            "shard": 0,
+            "parts": {"data": k},
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+        save_file(st_tensors, str(root / "model.safetensors"))
+        manifest = {
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": {"shards": [{"file": "model.safetensors"}]},
+            "tensors": manifest_tensors,
+        }
+        (root / "fitq_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        prev_fmt = os.environ.get("TANDEM_ENGINE_QWEN4_EXPERTS_FMT")
+        try:
+            os.environ["TANDEM_ENGINE_QWEN4_EXPERTS_FMT"] = "bf16"
+            loaded_cfg, loaded, timing = N.load(str(root), device="cpu", log=None)
+            try:
+                assert loaded.has_vision is False
+                assert "fitq2" in loaded.notes and "ple-bf16-warm" in loaded.notes, loaded.notes
+                assert 0 in loaded.mtp_experts and timing["notes"] == loaded.notes
+
+                ref_loaded = N.host_loaded(cfg, sd, dtype=torch.bfloat16, experts_fmt="bf16")
+                prompt = [5, 11, 23, 7, 19, 31]
+
+                rt_fitq = Runtime(D.describe(loaded_cfg, loaded, device="cpu", max_len=64, dtype=torch.bfloat16), "cpu", 64)
+                rt_ref = Runtime(D.describe(cfg, ref_loaded, device="cpu", max_len=64, dtype=torch.bfloat16), "cpu", 64)
+                st_f = rt_fitq.new_state(64)
+                st_r = rt_ref.new_state(64)
+                lg_f = rt_fitq.prompt(st_f, prompt)
+                lg_r = rt_ref.prompt(st_r, prompt)
+                assert torch.isfinite(lg_f).all()
+                assert torch.equal(lg_f, lg_r), (lg_f - lg_r).abs().max().item()
+
+                # Exercise MTP layer-0 forward on the FITQ-loaded checkpoint.
+                head = MTP.Qwen4MTPHead(None, loaded_cfg, loaded, depth=1, max_len=64)
+                hc = torch.randn((2, loaded_cfg.hc_hidden_size), dtype=torch.bfloat16)
+                mtp_lg, next_hc = head.forward_step(torch.tensor([11, 23], dtype=torch.long), hc, 0, write=True)
+                assert mtp_lg.shape == (2, loaded_cfg.vocab_size) and torch.isfinite(mtp_lg).all()
+                assert next_hc.shape == hc.shape and torch.isfinite(next_hc).all()
+            finally:
+                for tbl in loaded.ple_tables.values():
+                    tbl.close()
+        finally:
+            if prev_fmt is None:
+                os.environ.pop("TANDEM_ENGINE_QWEN4_EXPERTS_FMT", None)
+            else:
+                os.environ["TANDEM_ENGINE_QWEN4_EXPERTS_FMT"] = prev_fmt
 
 
 if __name__ == "__main__":

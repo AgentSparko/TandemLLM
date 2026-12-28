@@ -668,6 +668,7 @@ MODULES = (
     "engine/models/hc_cascade_qwen4_moe/knobs.py",
     "engine/models/qwen4_moe/config.py",
     "engine/models/qwen4_moe/describe.py",
+    "engine/models/qwen4_moe/fitq_loader.py",
     "engine/models/qwen4_moe/kernels.py",
     "engine/models/qwen4_moe/knobs.py",
     "engine/models/qwen4_moe/names.py",
