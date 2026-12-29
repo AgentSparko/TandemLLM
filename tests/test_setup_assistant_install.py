@@ -4,12 +4,16 @@ Wren's model (Qwen3.5-2B, about 4.3 GB) is what `install.sh --setup` fetches. Wi
 `--no-assistant` the installer downloads no model at all and TandemApp asks for it with the
 install route when Chat is turned on:
 
-  1  the install downloads Qwen/Qwen3.5-2B into ~/.qwen38-spark-engine/models/qwen3.5-2b in the
-     background: `downloading` then `present`; a second call downloads nothing   test_install_then_present
-  2  a failed download is reported as failed with its error, and a retry runs  test_failed_then_retry
-  3  a model already on disk is present without a download                      test_already_on_disk
-  4  GET /v1/setup/assistant/status carries `model_install`, and the POST route answers its state
-                                                                              test_status_and_route
+  1  the install downloads Qwen/Qwen3.5-2B into a sibling `.partial` staging dir and promotes it
+     into ~/.qwen38-spark-engine/models/qwen3.5-2b once complete; a second call is idempotent
+                                                                              test_install_then_present
+  2  a failed download is reported as failed with its error even if config/tokenizer already
+     landed, stays unchooseable, and a retry resumes and promotes             test_failed_then_retry
+  3  concurrent install calls while a download is active reuse the in-flight download, and
+     `choose()` does not expose partial files mid-download                    test_concurrent_download_and_partial_isolation
+  4  a model already on disk is present without a download                    test_already_on_disk
+  5  GET /v1/setup/assistant/status carries `model_install`, clears stale `not_on_disk` once
+     weights arrive, and the POST route answers its state                     test_status_and_route
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,6 +43,9 @@ class _TempModels:
         return self
 
     def __exit__(self, *exc):
+        t = wren._INSTALL_THREAD
+        if t is not None and t.is_alive():
+            t.join(timeout=5.0)
         wren.MODELS_DIR, wren._INSTALL_THREAD = self.dir, self.thread
         wren.INSTALL.clear()
         wren.INSTALL.update(self.state)
@@ -54,11 +62,14 @@ def _wait(pred, timeout=5.0):
     return False
 
 
-def _write_model(folder):
+def _write_model(folder, *, weights: bool = True):
     os.makedirs(folder, exist_ok=True)
     for f in ("config.json", "tokenizer.json"):
         with open(os.path.join(folder, f), "w", encoding="utf-8") as fh:
             fh.write("{}")
+    if weights:
+        with open(os.path.join(folder, "model.safetensors"), "wb") as fh:
+            fh.write(b"weights")
 
 
 def test_install_then_present():
@@ -72,7 +83,9 @@ def test_install_then_present():
         st = wren.install_model(downloader=fake)
         assert st["state"] == "downloading", st
         assert _wait(lambda: wren.model_install_state()["state"] == "present")
-        assert seen == [("Qwen/Qwen3.5-2B", wren.wren_folder())], seen
+        assert seen == [("Qwen/Qwen3.5-2B", f"{wren.wren_folder()}.partial")], seen
+        assert wren.choose()[0] == "qwen3.5-2b"
+        assert not os.path.exists(f"{wren.wren_folder()}.partial")
         # idempotent: the model is there, nothing is downloaded again
         st = wren.install_model(downloader=fake)
         assert st["state"] == "present" and len(seen) == 1, (st, seen)
@@ -81,21 +94,52 @@ def test_install_then_present():
 def test_failed_then_retry():
     with _TempModels():
         def boom(repo, folder):
+            # Simulate network drop after tiny metadata files landed before weights
+            _write_model(folder, weights=False)
             raise RuntimeError("network down")
 
         wren.install_model(downloader=boom)
         assert _wait(lambda: wren.model_install_state()["state"] == "failed")
         st = wren.model_install_state()
-        assert "RuntimeError: network down" in (st["error"] or ""), st
+        assert st["state"] == "failed" and "RuntimeError: network down" in (st["error"] or ""), st
+        assert wren.choose()[0] is None
         seen = []
 
         def good(repo, folder):
-            seen.append(repo)
+            seen.append((repo, os.path.isfile(os.path.join(folder, "config.json"))))
             _write_model(folder)
 
-        wren.install_model(downloader=good)
+        st = wren.install_model(downloader=good)
+        assert st["state"] == "downloading", st
         assert _wait(lambda: wren.model_install_state()["state"] == "present")
-        assert seen == ["Qwen/Qwen3.5-2B"], seen
+        # Retry reused the staging directory so snapshot_download can resume
+        assert seen == [("Qwen/Qwen3.5-2B", True)], seen
+        assert wren.choose()[0] == "qwen3.5-2b"
+
+
+def test_concurrent_download_and_partial_isolation():
+    with _TempModels():
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow(repo, folder):
+            calls.append(repo)
+            _write_model(folder, weights=False)
+            started.set()
+            assert release.wait(timeout=5.0)
+            _write_model(folder, weights=True)
+
+        st1 = wren.install_model(downloader=slow)
+        assert st1["state"] == "downloading", st1
+        assert started.wait(timeout=5.0)
+        # While downloading, partial files must not expose the model to choose() or a second call
+        assert wren.choose()[0] is None
+        st2 = wren.install_model(downloader=slow)
+        assert st2["state"] == "downloading" and len(calls) == 1, (st2, calls)
+        release.set()
+        assert _wait(lambda: wren.model_install_state()["state"] == "present")
+        assert len(calls) == 1 and wren.choose()[0] == "qwen3.5-2b"
 
 
 def test_already_on_disk():
@@ -110,10 +154,14 @@ def test_already_on_disk():
 def test_status_and_route():
     import test_setup_api as t
     with _TempModels():
-        _write_model(wren.wren_folder())
         t._setup()
+        # Simulate setup-mode boot autoload when weights are absent, then weights arriving
+        code, body = t.call("POST", "/v1/setup/assistant/load", {})
+        assert code == 200 and body["state"] == "failed" and body["can_load"] is False, (code, body)
+        _write_model(wren.wren_folder())
         code, body = t.call("GET", "/v1/setup/assistant/status")
         assert code == 200 and body["name"] == "Wren", (code, body)
+        assert body["state"] == "not_loaded" and body["can_load"] is True and body["reason"] is None, body
         assert body["model_install"]["state"] == "present", body.get("model_install")
         code, body = t.call("POST", "/v1/setup/assistant/install", {})
         assert code == 200 and body["state"] == "present", (code, body)

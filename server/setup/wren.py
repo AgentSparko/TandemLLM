@@ -42,9 +42,11 @@ is dropped without a repair. The page asks with `tools: false` for its own last 
 from __future__ import annotations
 
 import collections
+import glob
 import json
 import os
 import re
+import shutil
 import threading
 import time
 
@@ -96,6 +98,24 @@ def model_dir(name: str) -> str:
     return os.path.join(os.path.expanduser(MODELS_DIR), name)
 
 
+def _dir_has_model(folder: str) -> bool:
+    """True when `folder` has config, tokenizer, and weights (all shards if indexed)."""
+    if not (os.path.isfile(os.path.join(folder, "config.json"))
+            and os.path.isfile(os.path.join(folder, "tokenizer.json"))):
+        return False
+    index = os.path.join(folder, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        try:
+            with open(index, encoding="utf-8") as fh:
+                wmap = json.load(fh).get("weight_map")
+            shards = set(wmap.values()) if isinstance(wmap, dict) else set()
+        except (OSError, ValueError, AttributeError):
+            return False
+        return bool(shards) and all(
+            isinstance(s, str) and os.path.isfile(os.path.join(folder, s)) for s in shards)
+    return bool(glob.glob(os.path.join(folder, "*.safetensors")))
+
+
 def choose() -> tuple[str | None, str | None, bool]:
     """(model name, its folder, a fallback) for the first of CHOICES on disk; (None, None, False).
     QSE_WREN_MODEL puts another Qwen3.5 size first (qwen3.5-4b: 12 of 13 right on the box's tool
@@ -105,24 +125,30 @@ def choose() -> tuple[str | None, str | None, bool]:
         tuple(c for c in CHOICES if c != first)
     for i, name in enumerate(choices):
         d = model_dir(name)
-        if os.path.isfile(os.path.join(d, "config.json")) and os.path.isfile(
-                os.path.join(d, "tokenizer.json")):
+        if _dir_has_model(d):
             return name, d, i > 0
     return None, None, False
 
 
-def claim_gib(name: str | None) -> float:
+def _model_spec(name: str | None) -> dict:
     from engine.generative.qwen35 import NAMES
-    return float((NAMES.get(name or "") or {}).get("claim_gib") or 0.0)
+    return NAMES.get(name or "") or {}
+
+
+def claim_gib(name: str | None) -> float:
+    return float(_model_spec(name).get("claim_gib") or 0.0)
 
 
 # On-demand install of Wren's model (POST /v1/setup/assistant/install). The engine's installer
 # fetches it for setup mode; with --no-assistant it is left out and TandemApp asks for it when
 # Chat is turned on (about 4.3 GB, in the background; the Setup Guide works without it).
-REPO = "Qwen/Qwen3.5-2B"
 INSTALL = {"state": "idle", "error": None, "started": None, "finished": None}
 _INSTALL_LOCK = threading.Lock()
 _INSTALL_THREAD = None
+
+
+def wren_repo() -> str:
+    return str(_model_spec(CHOICES[0]).get("repo") or "")
 
 
 def wren_folder() -> str:
@@ -130,9 +156,7 @@ def wren_folder() -> str:
 
 
 def _model_on_disk() -> bool:
-    d = wren_folder()
-    return os.path.isfile(os.path.join(d, "config.json")) and os.path.isfile(
-        os.path.join(d, "tokenizer.json"))
+    return _dir_has_model(wren_folder())
 
 
 def model_install_state() -> dict:
@@ -141,6 +165,7 @@ def model_install_state() -> dict:
         out = dict(INSTALL)
     if out["state"] in ("idle", "failed") and _model_on_disk():
         out["state"] = "present"
+        out["error"] = None
     return out
 
 
@@ -150,25 +175,41 @@ def _download_model(repo: str, folder: str) -> None:
     snapshot_download(repo, local_dir=folder, max_workers=8)
 
 
+def _promote_staging(staging: str, target: str) -> None:
+    """Swap a verified staging directory into `target` on the same filesystem."""
+    if os.path.lexists(target):
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        else:
+            os.unlink(target)
+    os.replace(staging, target)
+
+
 def install_model(downloader=None) -> dict:
     """Download Wren's model (Qwen3.5-2B) into ~/.qwen38-spark-engine/models/qwen3.5-2b in a
-    background thread; idempotent. A running download is reported, never started twice."""
+    background thread; idempotent. Downloads stage into a sibling `.partial` directory (resumable
+    across retries) and swap into place only once config, tokenizer and weights are present."""
     global _INSTALL_THREAD
-    if _model_on_disk():
-        with _INSTALL_LOCK:
-            if INSTALL["state"] in ("idle", "failed"):
-                INSTALL.update(state="present", error=None)
-            return dict(INSTALL)
     with _INSTALL_LOCK:
         if _INSTALL_THREAD is not None and _INSTALL_THREAD.is_alive():
             return dict(INSTALL)
+        if _model_on_disk():
+            if INSTALL["state"] in ("idle", "failed"):
+                INSTALL.update(state="present", error=None)
+            return dict(INSTALL)
+        target = wren_folder()
+        staging = f"{target}.partial"
+        repo = wren_repo()
         INSTALL.update(state="downloading", error=None, started=time.time(), finished=None)
 
         def _run() -> None:
             try:
-                (downloader or _download_model)(REPO, wren_folder())
-                if not _model_on_disk():
-                    raise RuntimeError("the download finished without config.json and tokenizer.json")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                (downloader or _download_model)(repo, staging)
+                if not _dir_has_model(staging):
+                    raise RuntimeError(
+                        "the download finished without config.json, tokenizer.json and weights")
+                _promote_staging(staging, target)
             except Exception as exc:                                   # noqa: BLE001
                 with _INSTALL_LOCK:
                     INSTALL.update(state="failed", error=f"{type(exc).__name__}: {exc}"[:300],
@@ -331,6 +372,8 @@ class Wren:
     def state(self) -> str:
         with self._lock:
             if self.slot is None:
+                if self.error == "not_on_disk" and choose()[0] is not None:
+                    self.error = None
                 if self.error:
                     return "failed"
                 return "refused" if self.refusal else "not_loaded"

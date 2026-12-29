@@ -201,6 +201,7 @@
 | `--app-wheel-sha256 HEX` | the wheel's sha256, checked before it is installed |
 | `--engine-only` | the engine alone, a new install's default; on a re-run it turns the chat off |
 | `--setup` | set up instead of a model now: install the code and Wren's model only, then start setup mode (the Setup API, /v1/setup/\*, for TandemApp's Setup page; docs/setup.md); 127.0.0.1 unless --host says otherwise |
+| `--no-assistant` | with --setup: download no model at all (not Wren's ~4.3 GB model, nor the corpus shards); setup mode starts with the Setup API alone, and Wren's model is fetched later with POST /v1/setup/assistant/install (TandemApp does it when Chat is turned on) |
 | `--force-setup` | with --setup, on a directory that already has a configured engine |
 | `--systemd` | also install a systemd user unit, tandemllm.service (off by default) |
 | `--runtime-only` | the engine's source and Python environment only: no weights, no corpus, no config, no start (what TandemApp's Add Spark wizard installs on a new node) |

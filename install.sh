@@ -701,6 +701,7 @@ fi
 MEM_AVAIL="$(meminfo_gib MemAvailable)"
 MIN_FREE=64; [ "$SPARK" = 1 ] || MIN_FREE=16      # host RAM on a discrete-GPU box
 [ "$SETUP" = 1 ] && MIN_FREE=8                     # setup mode holds Wren alone
+[ "$NO_ASSISTANT" = 1 ] && MIN_FREE=4              # --no-assistant: nothing loads at start
 [ "$RUNTIME_ONLY" = 1 ] && MIN_FREE=4              # nothing is loaded: the engine starts later
 [ "$UPDATE" = 1 ] && MIN_FREE=4                    # the same: an update starts nothing
 if [ "$MEM_AVAIL" -ge "$MIN_FREE" ]; then
