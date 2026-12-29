@@ -13,6 +13,10 @@ bash install.sh --setup --yes
 
 `install.sh --setup` installs the code and the Python environment, downloads only Wren's model (Qwen3.5-2B, 4.3 GB) and the two Wikipedia shards of the lookup corpus (1.2 GB), writes the config with no weights, and starts setup mode. The corpus itself needs the model's tokenizer, so the install job builds it after the model's download ([speculative-decoding.md](speculative-decoding.md#the-corpus-of-each-tokenizer)). Then pick a model with the Setup Guide. The engine serves its API, `/v1/setup/*`, and no page:
 
+With `--no-assistant` the installer downloads no model at all: neither Wren's model nor the corpus
+shards. Setup mode starts with the Setup API alone, and Wren's model is fetched later with
+`POST /v1/setup/assistant/install` (TandemApp sends it when Chat is turned on; about 4.3 GB).
+
 - In a terminal on the box: `~/TandemLLM/bin/tandem setup`, the same guide, step by step.
 - In a browser: TandemApp's Setup page, pointed at the engine, `http://127.0.0.1:8000` on the box itself.
 - From another computer: setup mode listens on 127.0.0.1 only, so open an SSH tunnel first, `ssh -L 8000:127.0.0.1:8000 <user>@<box>`, and then use `http://127.0.0.1:8000` on that computer.
@@ -148,6 +152,7 @@ Wren is Qwen3.5-2B (Qwen3.5-0.8B when the 2B is not on disk) on the engine's own
 - A turn always ends in words. After a call the page sends the result back and asks again, at most 4 rounds. A change the page refuses gets one repair, and the last round asks for words only (`"tools": false` in the chat body), so the server gives the model no tools and drops any call it still writes.
 - On a phone the sheet stays open while Wren works. A change shows in the sheet as a toast with Show me, which closes the sheet, scrolls to the field and highlights it. A refused call leaves the sheet alone.
 - It cannot finish, apply, reset, load or unload anything.
+- Its model is fetched on demand: `POST /v1/setup/assistant/install` downloads Qwen3.5-2B into `~/.qwen38-spark-engine/models/qwen3.5-2b` in the background when it is not on disk (idempotent; `install.sh --setup --no-assistant` downloads nothing). Its state is `model_install` in `GET /v1/setup/assistant/status`: `present`, `downloading`, `failed` (with the error) or `idle`.
 - On a serving engine it loads only when asked (`POST /v1/setup/assistant/load`), through the residency planner. If the narrator is loaded with the same model, Wren borrows the narrator's copy and costs no memory. It is the first thing given back when the KV pool needs memory, and it unloads itself after 5 minutes without a poll or a chat.
 - It generates in slices of 150 ms while no request runs or waits, so a request that arrives waits at most one slice.
 - The chat's text is never logged.
