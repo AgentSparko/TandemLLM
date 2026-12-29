@@ -116,6 +116,72 @@ def claim_gib(name: str | None) -> float:
     return float((NAMES.get(name or "") or {}).get("claim_gib") or 0.0)
 
 
+# On-demand install of Wren's model (POST /v1/setup/assistant/install). The engine's installer
+# fetches it for setup mode; with --no-assistant it is left out and TandemApp asks for it when
+# Chat is turned on (about 4.3 GB, in the background; the Setup Guide works without it).
+REPO = "Qwen/Qwen3.5-2B"
+INSTALL = {"state": "idle", "error": None, "started": None, "finished": None}
+_INSTALL_LOCK = threading.Lock()
+_INSTALL_THREAD = None
+
+
+def wren_folder() -> str:
+    return model_dir(CHOICES[0])
+
+
+def _model_on_disk() -> bool:
+    d = wren_folder()
+    return os.path.isfile(os.path.join(d, "config.json")) and os.path.isfile(
+        os.path.join(d, "tokenizer.json"))
+
+
+def model_install_state() -> dict:
+    """The state of Wren's model on this box: present, downloading, failed or idle (absent)."""
+    with _INSTALL_LOCK:
+        out = dict(INSTALL)
+    if out["state"] in ("idle", "failed") and _model_on_disk():
+        out["state"] = "present"
+    return out
+
+
+def _download_model(repo: str, folder: str) -> None:
+    from huggingface_hub import snapshot_download
+    os.makedirs(folder, exist_ok=True)
+    snapshot_download(repo, local_dir=folder, max_workers=8)
+
+
+def install_model(downloader=None) -> dict:
+    """Download Wren's model (Qwen3.5-2B) into ~/.qwen38-spark-engine/models/qwen3.5-2b in a
+    background thread; idempotent. A running download is reported, never started twice."""
+    global _INSTALL_THREAD
+    if _model_on_disk():
+        with _INSTALL_LOCK:
+            if INSTALL["state"] in ("idle", "failed"):
+                INSTALL.update(state="present", error=None)
+            return dict(INSTALL)
+    with _INSTALL_LOCK:
+        if _INSTALL_THREAD is not None and _INSTALL_THREAD.is_alive():
+            return dict(INSTALL)
+        INSTALL.update(state="downloading", error=None, started=time.time(), finished=None)
+
+        def _run() -> None:
+            try:
+                (downloader or _download_model)(REPO, wren_folder())
+                if not _model_on_disk():
+                    raise RuntimeError("the download finished without config.json and tokenizer.json")
+            except Exception as exc:                                   # noqa: BLE001
+                with _INSTALL_LOCK:
+                    INSTALL.update(state="failed", error=f"{type(exc).__name__}: {exc}"[:300],
+                                   finished=time.time())
+            else:
+                with _INSTALL_LOCK:
+                    INSTALL.update(state="present", error=None, finished=time.time())
+
+        _INSTALL_THREAD = threading.Thread(target=_run, name="wren-model-install", daemon=True)
+        _INSTALL_THREAD.start()
+        return dict(INSTALL)
+
+
 def _secret_free(value, key: str = ""):
     """The page state with every value of a key that looks like a secret replaced."""
     if isinstance(value, dict):
@@ -303,6 +369,7 @@ class Wren:
                 "claim_gib": 0.0 if self.borrowed else (claim_gib(model) if model else None),
                 "can_load": name is not None and st in ("not_loaded", "refused", "failed"),
                 "borrowed": self.borrowed, "window": self.window(),
+                "model_install": model_install_state(),
                 "loading_s": (round(self.clock() - self.load_started, 1)
                               if st == "loading" and self.load_started else None),
                 "stats": dict(self.stats)}

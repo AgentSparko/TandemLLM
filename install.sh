@@ -19,7 +19,8 @@
 #      SSH host key's fingerprint and the address as the last lines; --no-pair skips it
 #
 # With --setup (docs/setup.md) it installs the code and the venv, downloads only Wren's model
-# (Qwen3.5-2B, the setup guide's assistant), writes the config with no weights and the marker
+# (Qwen3.5-2B, the setup guide's assistant; --no-assistant downloads no model at all), writes the
+# config with no weights and the marker
 # src/run/setup-pending, and starts SETUP MODE: the Setup Guide's API (/v1/setup/*) and Wren, no
 # model of Qwen's. `bin/tandem setup` in a terminal, or TandemApp's Setup page pointed at the engine,
 # picks the weights, the tools and the parallelism and installs them; until then a start (and a
@@ -288,6 +289,7 @@ RETIRE_BACKENDS=0
 PAIR=1
 PAIR_HOST=0
 PAIR_LOCK=0
+NO_ASSISTANT=0
 
 usage() {
     cat <<EOF
@@ -316,6 +318,10 @@ Usage: bash install.sh [options]
   --setup           set up instead of a model now: install the code and Wren's model only, then
                     start setup mode (the Setup API, /v1/setup/*, for TandemApp's Setup page;
                     docs/setup.md); 127.0.0.1 unless --host says otherwise
+  --no-assistant    with --setup: download no model at all (not Wren's ~4.3 GB model, nor the
+                    corpus shards); setup mode starts with the Setup API alone, and Wren's model
+                    is fetched later with POST /v1/setup/assistant/install (TandemApp does it
+                    when Chat is turned on)
   --force-setup     with --setup, on a directory that already has a configured engine
   --systemd         also install a systemd user unit, tandemllm.service (off by default)
   --runtime-only    the engine's source and Python environment only: no weights, no corpus, no
@@ -364,6 +370,7 @@ while [ $# -gt 0 ]; do
         --app-wheel-sha256) need_arg "$@"; APP_SHA="$2"; shift 2 ;;
         --app-wheel-sha256=*) APP_SHA="${1#*=}"; shift ;;
         --setup) SETUP=1; shift ;;
+        --no-assistant) NO_ASSISTANT=1; shift ;;
         --force-setup) FORCE_SETUP=1; shift ;;
         --systemd) SYSTEMD=1; shift ;;
         --runtime-only) RUNTIME_ONLY=1; START=0; CORPUS_MODE=none; shift ;;
@@ -411,6 +418,9 @@ if [ "$UPDATE" = 1 ]; then
     done
     [ "$SETUP" = 0 ] && [ "$RUNTIME_ONLY" = 0 ] || die "--update goes alone: not with --setup or --runtime-only"
 fi
+if [ "$NO_ASSISTANT" = 1 ] && [ "$SETUP" != 1 ]; then
+    die "--no-assistant goes with --setup: setup mode with no model downloaded"
+fi
 
 SRC="$DIR/src"
 VENV="$DIR/venv"
@@ -441,7 +451,11 @@ fi
 if [ "$SETUP" = 1 ]; then
     # the corpus needs the model's tokenizer, which the setup guide fetches later: here its Wikipedia
     # shards alone, so the build after the model's download needs no network (#97)
-    [ "$CORPUS_MODE" = none ] || CORPUS_MODE=shards
+    if [ "$NO_ASSISTANT" = 1 ]; then
+        CORPUS_MODE=none                      # no model, no tokenizer: nothing is fetched for Wren
+    else
+        [ "$CORPUS_MODE" = none ] || CORPUS_MODE=shards
+    fi
     if [ -f "$RUN/ops/serve.env" ] && [ ! -f "$SRC/run/setup-pending" ] && [ "$FORCE_SETUP" != 1 ]; then
         die "$DIR already has a configured engine; --setup would stop it. Add --force-setup to set it up again in the browser"
     fi
@@ -658,6 +672,7 @@ still_to_get() {
 TO_GET=$(( $(still_to_get "$(hf_repo_dir "$BASE_REPO")" "$BASE_GIB") + $(still_to_get "$(hf_repo_dir "$NVFP4_REPO")" "$NVFP4_GIB")
          + $(still_to_get "$(hf_repo_dir "$B8_REPO")" "$DRAFTER_GIB") + $(still_to_get "$(hf_repo_dir "$B16_REPO")" "$DRAFTER_GIB") ))
 [ "$SETUP" = 1 ] && TO_GET=5           # Wren's model (and the corpus' shards); the setup guide checks the weights' room
+[ "$NO_ASSISTANT" = 1 ] && TO_GET=0    # --no-assistant: setup mode downloads no model at all
 [ "$RUNTIME_ONLY" = 1 ] && TO_GET=0    # no weights: Serve a model checks their room
 [ "$UPDATE" = 1 ] && TO_GET=0          # the weights the install has stay as they are
 [ "$CORPUS_MODE" != none ] && [ ! -f "$CORPUS_DIR/meta.json" ] \
@@ -793,7 +808,7 @@ if [ -n "${HF_TOKEN:-}" ]; then HF_AUTH="$HF_TOKEN"; ok "HF token from HF_TOKEN/
 elif [ -r "$HF_TOKEN_FILE" ]; then HF_AUTH="$(cat "$HF_TOKEN_FILE")"; ok "HF token from $HF_TOKEN_FILE"
 else info "no Hugging Face token: fine, the weights are public"
 fi
-if [ "$SETUP" = 1 ]; then
+if [ "$SETUP" = 1 ] && [ "$NO_ASSISTANT" != 1 ]; then
     code="$(curl -s -o /dev/null -w '%{http_code}' -m 20 "https://huggingface.co/api/models/$WREN_REPO" || true)"
     [ "$code" = 200 ] && ok "Hugging Face: $WREN_REPO is readable" \
         || warn "cannot read $WREN_REPO (HTTP ${code:-none}): setup mode starts without Wren's chat"
@@ -979,7 +994,9 @@ step "Wren's model (the setup guide's assistant): $WREN_REPO"
 # no weights yet; the base snapshot's folder is where ops/use-profile.sh fetches it for a 27B profile
 # (OPS-95), this install's HF cache (HF_HOME), which the engine's default would not follow
 SNAP_BASE="$(hf_repo_dir "$BASE_REPO")/snapshots"; SNAP_NV=""; SNAP_B8=""; SNAP_B16=""
-if [ -f "$WREN_DIR/config.json" ] && [ -f "$WREN_DIR/tokenizer.json" ]; then
+if [ "$NO_ASSISTANT" = 1 ]; then
+    info "skipped (--no-assistant): no model is downloaded; Wren's model is fetched on demand (POST /v1/setup/assistant/install)"
+elif [ -f "$WREN_DIR/config.json" ] && [ -f "$WREN_DIR/tokenizer.json" ]; then
     ok "already here: $WREN_DIR"
 elif [ "$DRY" = 1 ]; then
     note "snapshot_download $WREN_REPO into $WREN_DIR (about 4.3 GB)"
@@ -1599,6 +1616,9 @@ if [ "$SETUP" = 1 ]; then
     printf '\n%sSetup mode%s: no model is loaded yet. Point the Setup Guide at this engine and pick a model there:\n' "$B" "$N"
     printf 'TandemApp'"'"'s Setup page, with this engine'"'"'s address; this engine serves no page, only the Setup API (/v1/setup/*).\n'
     printf 'Or in this terminal: %s/bin/tandem setup   (the same guide, step by step; --help for scripts)\n' "$DIR"
+    if [ "$NO_ASSISTANT" = 1 ]; then
+        printf 'No model was downloaded (--no-assistant). Wren, the Setup Guide helper, is fetched when TandemApp turns Chat on.\n'
+    fi
     if [ "$NODE_WANT" = 1 ]; then
         printf 'TandemNode starts chatd once the setup is done (%s/bin/tandem chat status).\n\n' "$DIR"
     else

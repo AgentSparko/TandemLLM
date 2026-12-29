@@ -36,6 +36,9 @@ dashboard/src/api/types.ts `Setup*`).
     POST /v1/setup/assistant/unload       the memory back
     POST /v1/setup/assistant/chat         {messages, page} -> SSE of SetupChatEvent (`data: {...}`);
                                           /v1/setup/chat is the same route
+    POST /v1/setup/assistant/install      download Wren's model (Qwen3.5-2B, about 4.3 GB) if it
+                                          is not on disk, in the background (idempotent); the
+                                          state is `model_install` in assistant/status
 
 Every route is an admin route (server/auth.py, kind `setup`): open while no admin password is set,
 the admin token, a dashboard session or a tool on the box itself once one is. Every POST also must
@@ -311,6 +314,10 @@ def _post(h, app, parts: list[str], body) -> None:
         return retry_route(h, app, parts[1])
     if parts == ["remove"]:
         return remove_route(h, app, body)
+    if parts == ["assistant", "install"]:
+        from server.setup import wren as wren_mod
+        wren_of(app).touch()
+        return h._json(200, wren_mod.install_model(), extra_headers=NO_STORE)
     if parts == ["assistant", "load"]:
         return h._json(200, wren_of(app).load(), extra_headers=NO_STORE)
     if parts == ["assistant", "unload"]:
