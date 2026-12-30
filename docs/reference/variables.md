@@ -469,6 +469,7 @@ TandemEngine reads four families of settings. Engine switches are `QWEN38_*` var
 | `TANDEM_ENGINE_NARRATOR_DIR` | `none` | `server/conductor/inproc.py` |
 | `TANDEM_ENGINE_NEMOCHONK_ANCHOR_GRID` | `4096` | `engine/models/nemochonk/describe.py` |
 | `TANDEM_ENGINE_NEMOCHONK_DRAFT_HEAD` | `none` | `engine/models/nemochonk/describe.py` |
+| `TANDEM_ENGINE_NEMOCHONK_DSA_KV` | `none` | `engine/methods/ops/index_dsa.py` |
 | `TANDEM_ENGINE_NEMOCHONK_EXACT_CHUNK` | `0` | `engine/models/nemochonk/describe.py` |
 | `TANDEM_ENGINE_NEMOCHONK_EXL3` | `none` | `engine/models/nemochonk/names.py` |
 | `TANDEM_ENGINE_NEMOCHONK_EXL3_EXPERTS` | `none` | `engine/models/nemochonk/names.py` |
@@ -479,6 +480,7 @@ TandemEngine reads four families of settings. Engine switches are `QWEN38_*` var
 | `TANDEM_ENGINE_NEMOCHONK_MTP_DEPTH` | `3` | `engine/models/nemochonk/describe.py` |
 | `TANDEM_ENGINE_NEMOCHONK_MXFP8_CONVERT` | `1` | `engine/models/nemochonk/names.py` |
 | `TANDEM_ENGINE_NEMOCHONK_OFF_THINK_PAIR` | `1` | `engine/models/nemochonk/tokenizer.py` |
+| `TANDEM_ENGINE_NEMOCHONK_SMQA_KV` | `none` | `engine/methods/ops/attn_sparse_mqa.py` |
 | `TANDEM_ENGINE_NEMOCHONK_VISION_FP32` | `1` | `engine/models/nemochonk/vision.py` |
 | `TANDEM_ENGINE_NEMOCHONK_WIDTHS` | `none` | `engine/models/nemochonk/describe.py` |
 | `TANDEM_ENGINE_NH_KV_FP8` | `0` | `engine/models/nemotron_h/engine.py` |

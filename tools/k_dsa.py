@@ -18,6 +18,8 @@ try:
     import triton.language as tl
     from triton.language.extra.cuda import libdevice as _ld
 
+    from tools.k_phase_mqa import _lookup4, phase_index_queries
+
     HAVE_TRITON = True
 except Exception:  # noqa: BLE001
     HAVE_TRITON = False
@@ -47,6 +49,15 @@ def quantize_fp8_ue8m0_rows(
     amax_floor: float = DEFAULT_AMAX_FLOOR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize `[..., D]` rows to `(uint8 e4m3fn codes [..., D], fp32 power-of-2 scales [...])`."""
+    if HAVE_TRITON and x.is_cuda and x.dim() == 2 and x.stride(1) == 1 and float(amax_floor) == DEFAULT_AMAX_FLOOR:
+        m, d = int(x.shape[0]), int(x.shape[1])
+        q = torch.empty((m, d), dtype=torch.uint8, device=x.device)
+        sc = torch.empty((m,), dtype=torch.float32, device=x.device)
+        _quant_fp8_rows_kernel[(m,)](
+            x, q.view(torch.float8_e4m3fn), sc, x.stride(0), q.stride(0), m,
+            D=d, BLOCK_D=triton.next_power_of_2(d), num_warps=4,
+        )
+        return q, sc
     xf = x.float()
     amax = xf.abs().amax(dim=-1)
     scale = ue8m0_ceil_scale(amax, amax_floor=amax_floor)
@@ -56,6 +67,20 @@ def quantize_fp8_ue8m0_rows(
 
 
 if HAVE_TRITON:
+
+    @triton.jit
+    def _quant_fp8_rows_kernel(x_ptr, q_ptr, s_ptr, stride_x, stride_q, M, D: tl.constexpr, BLOCK_D: tl.constexpr):
+        """Per-row UE8M0 FP8 quantization of `[M, D]` rows (the rule of `quantize_fp8_ue8m0_rows`)."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_D)
+        mask = cols < D
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-10)
+        bits = _ld.div_rn(amax, 448.0).to(tl.uint32, bitcast=True)
+        sc = ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+        inv = tl.where(sc == 0.0, 0.0, _ld.div_rn(1.0, sc))
+        tl.store(q_ptr + row * stride_q + cols, tl.clamp(x * inv, -448.0, 448.0).to(tl.float8e4nv), mask=mask)
+        tl.store(s_ptr + row, sc)
 
     @triton.jit
     def _dsa_score_stripe_tc_kernel(
@@ -73,7 +98,11 @@ if HAVE_TRITON:
         N_KEYS,
         q_start,
         causal_base,
+        kr_ptr, cb_ptr, h_ptr, s_ptr, kw_ptr, km_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
         IS_CAUSAL: tl.constexpr,
+        PHASE: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        BITS: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_Q: tl.constexpr,
@@ -100,22 +129,47 @@ if HAVE_TRITON:
                 return
 
         offs_d = tl.arange(0, D)
-        k_tile = tl.load(
-            k_ptr + offs_k[:, None] * stride_kn + offs_d[None, :],
-            mask=k_mask[:, None],
-            other=0.0,
-        )
-        ks = tl.load(ks_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+        if PHASE:
+            # the key's raw codebook vector as its four component tiles (never an interleaved tile
+            # as a dot operand: `_lookup` is right only as the left one); the Hadamard, signs,
+            # weight and mean sit in the query
+            y0, y1, y2, y3 = _lookup4(k_ptr, cb_ptr, offs_k, k_mask, stride_kn, 0, D // 4, BITS)
+            rms = tl.load(kr_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+            y0 = y0 * rms[:, None]
+            y1 = y1 * rms[:, None]
+            y2 = y2 * rms[:, None]
+            y3 = y3 * rms[:, None]
+            ks = tl.full([BLOCK_K], 1.0, dtype=tl.float32)
+        else:
+            k_tile = tl.load(
+                k_ptr + offs_k[:, None] * stride_kn + offs_d[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            ks = tl.load(ks_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float32)
 
         acc = tl.zeros([BLOCK_Q, BLOCK_K], dtype=tl.float32)
         for h in tl.static_range(H):
-            qh = tl.load(
-                q_ptr + offs_q[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
-                mask=q_mask[:, None],
-                other=0.0,
-            )
             wh = tl.load(w_ptr + offs_q * stride_wm + h, mask=q_mask, other=0.0).to(tl.float32)
-            dot = tl.dot(qh, tl.trans(k_tile), out_dtype=tl.float32)
+            if PHASE:
+                # the query's four component columns (4b + c), one dot each
+                qb = tl.arange(0, D // 4)
+                qbase = qt_ptr + offs_q[:, None] * stride_qm + h * stride_qh
+                q0 = tl.load(qbase + (qb * 4)[None, :], mask=q_mask[:, None], other=0.0)
+                q1 = tl.load(qbase + (qb * 4 + 1)[None, :], mask=q_mask[:, None], other=0.0)
+                q2 = tl.load(qbase + (qb * 4 + 2)[None, :], mask=q_mask[:, None], other=0.0)
+                q3 = tl.load(qbase + (qb * 4 + 3)[None, :], mask=q_mask[:, None], other=0.0)
+                bh = tl.load(bias_ptr + offs_q * stride_wm + h, mask=q_mask, other=0.0).to(tl.float32)
+                dot = (tl.dot(q0, tl.trans(y0), out_dtype=tl.float32) + tl.dot(q1, tl.trans(y1), out_dtype=tl.float32)
+                       + tl.dot(q2, tl.trans(y2), out_dtype=tl.float32) + tl.dot(q3, tl.trans(y3), out_dtype=tl.float32)
+                       + bh[:, None])
+            else:
+                qh = tl.load(
+                    q_ptr + offs_q[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
+                )
+                dot = tl.dot(qh, tl.trans(k_tile), out_dtype=tl.float32)
             acc += tl.maximum(dot, 0.0) * wh[:, None]
 
         score = acc * ks[None, :]
@@ -147,8 +201,12 @@ if HAVE_TRITON:
         N_KEYS,
         q_start,
         causal_base,
+        kr_ptr, cb_ptr, h_ptr, s_ptr, kw_ptr, km_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
         CAP: tl.constexpr,
         IS_CAUSAL: tl.constexpr,
+        PHASE: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        BITS: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_Q: tl.constexpr,
@@ -168,22 +226,47 @@ if HAVE_TRITON:
                 return
 
         offs_d = tl.arange(0, D)
-        k_tile = tl.load(
-            k_ptr + offs_k[:, None] * stride_kn + offs_d[None, :],
-            mask=k_mask[:, None],
-            other=0.0,
-        )
-        ks = tl.load(ks_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+        if PHASE:
+            # the key's raw codebook vector as its four component tiles (never an interleaved tile
+            # as a dot operand: `_lookup` is right only as the left one); the Hadamard, signs,
+            # weight and mean sit in the query
+            y0, y1, y2, y3 = _lookup4(k_ptr, cb_ptr, offs_k, k_mask, stride_kn, 0, D // 4, BITS)
+            rms = tl.load(kr_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+            y0 = y0 * rms[:, None]
+            y1 = y1 * rms[:, None]
+            y2 = y2 * rms[:, None]
+            y3 = y3 * rms[:, None]
+            ks = tl.full([BLOCK_K], 1.0, dtype=tl.float32)
+        else:
+            k_tile = tl.load(
+                k_ptr + offs_k[:, None] * stride_kn + offs_d[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            ks = tl.load(ks_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float32)
 
         acc = tl.zeros([BLOCK_Q, BLOCK_K], dtype=tl.float32)
         for h in tl.static_range(H):
-            qh = tl.load(
-                q_ptr + offs_q[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
-                mask=q_mask[:, None],
-                other=0.0,
-            )
             wh = tl.load(w_ptr + offs_q * stride_wm + h, mask=q_mask, other=0.0).to(tl.float32)
-            dot = tl.dot(qh, tl.trans(k_tile), out_dtype=tl.float32)
+            if PHASE:
+                # the query's four component columns (4b + c), one dot each
+                qb = tl.arange(0, D // 4)
+                qbase = qt_ptr + offs_q[:, None] * stride_qm + h * stride_qh
+                q0 = tl.load(qbase + (qb * 4)[None, :], mask=q_mask[:, None], other=0.0)
+                q1 = tl.load(qbase + (qb * 4 + 1)[None, :], mask=q_mask[:, None], other=0.0)
+                q2 = tl.load(qbase + (qb * 4 + 2)[None, :], mask=q_mask[:, None], other=0.0)
+                q3 = tl.load(qbase + (qb * 4 + 3)[None, :], mask=q_mask[:, None], other=0.0)
+                bh = tl.load(bias_ptr + offs_q * stride_wm + h, mask=q_mask, other=0.0).to(tl.float32)
+                dot = (tl.dot(q0, tl.trans(y0), out_dtype=tl.float32) + tl.dot(q1, tl.trans(y1), out_dtype=tl.float32)
+                       + tl.dot(q2, tl.trans(y2), out_dtype=tl.float32) + tl.dot(q3, tl.trans(y3), out_dtype=tl.float32)
+                       + bh[:, None])
+            else:
+                qh = tl.load(
+                    q_ptr + offs_q[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
+                )
+                dot = tl.dot(qh, tl.trans(k_tile), out_dtype=tl.float32)
             acc += tl.maximum(dot, 0.0) * wh[:, None]
 
         score = acc * ks[None, :]
@@ -265,7 +348,11 @@ if HAVE_TRITON:
         stride_sm,
         stride_im,
         K_BUCKET,
+        kr_ptr, cb_ptr, h_ptr, s_ptr, kw_ptr, km_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
         TOPK: tl.constexpr,
+        PHASE: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        BITS: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -302,18 +389,39 @@ if HAVE_TRITON:
 
         safe_slot = tl.where(valid, slot, 0)
         offs_d = tl.arange(0, D)
-        k_tile = tl.load(
-            k_ptr + safe_slot[:, None] * stride_kn + offs_d[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        ks = tl.load(ks_ptr + safe_slot, mask=valid, other=0.0).to(tl.float32)
+        if PHASE:
+            # the key's raw codebook vector as its four component tiles; the Hadamard, signs,
+            # weight and mean sit in the query
+            y0, y1, y2, y3 = _lookup4(k_ptr, cb_ptr, safe_slot, valid, stride_kn, 0, D // 4, BITS)
+            rms = tl.load(kr_ptr + safe_slot, mask=valid, other=0.0).to(tl.float32)
+            y0 = y0 * rms[:, None]
+            y1 = y1 * rms[:, None]
+            y2 = y2 * rms[:, None]
+            y3 = y3 * rms[:, None]
+            ks = tl.full([BLOCK_K], 1.0, dtype=tl.float32)
+        else:
+            k_tile = tl.load(
+                k_ptr + safe_slot[:, None] * stride_kn + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            ks = tl.load(ks_ptr + safe_slot, mask=valid, other=0.0).to(tl.float32)
 
         acc = tl.zeros([BLOCK_K], dtype=tl.float32)
         for h in tl.static_range(H):
-            qh = tl.load(q_ptr + q_idx * stride_qm + h * stride_qh + offs_d).to(tl.float32)
             wh = tl.load(w_ptr + q_idx * stride_wm + h).to(tl.float32)
-            dot = tl.sum(k_tile * qh[None, :], axis=1)
+            if PHASE:
+                qb = tl.arange(0, D // 4)
+                qbase = qt_ptr + q_idx * stride_qm + h * stride_qh
+                q0 = tl.load(qbase + qb * 4).to(tl.float32)
+                q1 = tl.load(qbase + qb * 4 + 1).to(tl.float32)
+                q2 = tl.load(qbase + qb * 4 + 2).to(tl.float32)
+                q3 = tl.load(qbase + qb * 4 + 3).to(tl.float32)
+                bh = tl.load(bias_ptr + q_idx * stride_wm + h).to(tl.float32)
+                dot = tl.sum(y0 * q0[None, :] + y1 * q1[None, :] + y2 * q2[None, :] + y3 * q3[None, :], axis=1) + bh
+            else:
+                qh = tl.load(q_ptr + q_idx * stride_qm + h * stride_qh + offs_d).to(tl.float32)
+                dot = tl.sum(k_tile * qh[None, :], axis=1)
             acc += wh * tl.maximum(dot, 0.0)
 
         score = tl.where(valid, acc * ks, -float("inf"))
@@ -731,6 +839,12 @@ def _deterministic_topk_positions(scores: torch.Tensor, k_eff: int) -> tuple[tor
     return top_vals, top_pos
 
 
+def _phase_ptrs(phase):
+    """A phase tuple `(packed, rms, codec)` -> the six tensors a scoring kernel takes for it."""
+    packed, rms, codec = phase
+    return (rms, codec.cb, codec.hadamard, codec.signs, codec.w_k, codec.mu_k)
+
+
 def _score_and_topk_stripe(
     q_u8: torch.Tensor,
     w_eff: torch.Tensor,
@@ -741,31 +855,48 @@ def _score_and_topk_stripe(
     *,
     causal_base: int | None = None,
     q_start: int = 0,
+    phase: tuple | None = None,
 ) -> torch.Tensor:
-    """Score `[Q, H, D]` against `k_cache[:n_keys]` and return `[Q, topk]` int32 indices."""
+    """Score `[Q, H, D]` against `k_cache[:n_keys]` and return `[Q, topk]` int32 indices.
+
+    `phase=(packed, rms, codec)`: the keys are packed rows of the phase codec (3 bits an element)
+    and are decoded inside the kernel instead of being read as FP8.
+    """
     Q, H, D = q_u8.shape
     if HAVE_TRITON and q_u8.is_cuda:
         scores = torch.empty((Q, n_keys), dtype=torch.float32, device=q_u8.device)
         BLOCK_Q = 64
         BLOCK_K = 64
-        q_fp8 = q_u8.view(torch.float8_e4m3fn)
-        k_fp8 = k_cache[:n_keys].view(torch.float8_e4m3fn)
+        if phase is None:
+            q_arg = q_u8.view(torch.float8_e4m3fn)
+            q_extra = (q_arg, w_eff)                      # placeholders for the packed frame's query + bias
+            k_arg = k_cache[:n_keys].view(torch.float8_e4m3fn)
+            extra = (ks_cache[:n_keys],) * 6
+        else:
+            qt, bias = phase_index_queries(q_u8, phase[2])
+            q_arg, q_extra = qt, (qt, bias)
+            k_arg = phase[0][:n_keys]
+            extra = _phase_ptrs(phase)
         _dsa_score_stripe_tc_kernel[(triton.cdiv(Q, BLOCK_Q), triton.cdiv(n_keys, BLOCK_K))](
-            q_fp8,
+            q_arg,
             w_eff,
-            k_fp8,
+            k_arg,
             ks_cache[:n_keys],
             scores,
-            q_fp8.stride(0),
-            q_fp8.stride(1),
+            q_arg.stride(0),
+            q_arg.stride(1),
             w_eff.stride(0),
-            k_fp8.stride(0),
+            k_arg.stride(0),
             scores.stride(0),
             Q,
             n_keys,
             q_start,
             0 if causal_base is None else int(causal_base),
+            *extra,
+            *q_extra,
             IS_CAUSAL=(causal_base is not None),
+            PHASE=(phase is not None),
+            INV_SQRT_D=1.0 / (D ** 0.5), BITS=(12 if phase is None else phase[2].bits),
             H=H,
             D=D,
             BLOCK_Q=BLOCK_Q,
@@ -775,9 +906,14 @@ def _score_and_topk_stripe(
         )
     else:
         qf = q_u8.view(torch.float8_e4m3fn).float()  # [Q, H, D]
-        kf = k_cache[:n_keys].view(torch.float8_e4m3fn).float()  # [N, D]
-        dots = torch.einsum("qhd,nd->qhn", qf, kf)
-        scores = torch.einsum("qhn,qh->qn", F.relu(dots), w_eff) * ks_cache[:n_keys].unsqueeze(0)
+        if phase is None:
+            kf = k_cache[:n_keys].view(torch.float8_e4m3fn).float()  # [N, D]
+            dots = torch.einsum("qhd,nd->qhn", qf, kf)
+            scores = torch.einsum("qhn,qh->qn", F.relu(dots), w_eff) * ks_cache[:n_keys].unsqueeze(0)
+        else:
+            kf = phase[2].decode_k(phase[0][:n_keys], phase[1][:n_keys], torch.float32)
+            dots = torch.einsum("qhd,nd->qhn", qf, kf)
+            scores = torch.einsum("qhn,qh->qn", F.relu(dots), w_eff)
         if causal_base is not None:
             k_pos = torch.arange(n_keys, device=q_u8.device)[None, :]
             q_pos = (int(causal_base) + q_start + torch.arange(Q, device=q_u8.device))[:, None]
@@ -804,6 +940,8 @@ def _score_and_topk_stripe_compact(
     q_start: int = 0,
     cap: int = 6144,
     k_samp_cache: tuple[int, torch.Tensor, torch.Tensor] | None = None,
+    phase: tuple | None = None,
+    phase_samp: tuple | None = None,
 ) -> torch.Tensor:
     """Exact threshold-compacted FP8 Tensor-Core top-k for long context (`n_keys >= 16384`).
 
@@ -811,11 +949,21 @@ def _score_and_topk_stripe_compact(
     2) Scores every visible key with FP8 Tensor Cores and compacts ONLY `score >= tau` into `[Q, cap]`.
     3) Runs top-k over `[Q, cap]` (10x-42x smaller than `[Q, n_keys]`), with batched exact fallback
        for any rare underflow (`cnt < topk`) or overflow (`cnt > cap`) rows — 100% mathematically exact!
+
+    `phase` / `phase_samp` carry packed keys for the full cache and for the sample.
     """
     Q, H, D = q_u8.shape
     dev = q_u8.device
-    q_fp8 = q_u8.view(torch.float8_e4m3fn)
-    k_fp8 = k_cache[:n_keys].view(torch.float8_e4m3fn)
+    if phase is None:
+        q_arg = q_u8.view(torch.float8_e4m3fn)
+        q_extra = (q_arg, w_eff)                      # placeholders for the packed frame's query + bias
+        k_arg = k_cache[:n_keys].view(torch.float8_e4m3fn)
+        extra = (ks_cache[:n_keys],) * 6
+    else:
+        qt, bias = phase_index_queries(q_u8, phase[2])
+        q_arg, q_extra = qt, (qt, bias)
+        k_arg = phase[0][:n_keys]
+        extra = _phase_ptrs(phase)
 
     # Stage 1: Deterministic strided key sample for threshold proposal (reuses pre-packed sample!)
     if k_samp_cache is not None:
@@ -825,16 +973,20 @@ def _score_and_topk_stripe_compact(
         ks_samp = ks_samp_all[:n_samp]
     else:
         stride_s = 16 if n_keys < 98304 else 32
-        k_samp = k_fp8[::stride_s].contiguous()
+        k_samp = k_arg[::stride_s].contiguous()
         ks_samp = ks_cache[:n_keys:stride_s].contiguous()
         n_samp = int(k_samp.shape[0])
+    samp_extra = (ks_samp,) * 6 if phase is None else _phase_ptrs(phase_samp if phase_samp is not None else phase)
 
     s_scores = torch.empty((Q, n_samp), dtype=torch.float32, device=dev)
     BLOCK_Q_S, BLOCK_K_S = 64, 64
     _dsa_score_stripe_tc_kernel[(triton.cdiv(Q, BLOCK_Q_S), triton.cdiv(n_samp, BLOCK_K_S))](
-        q_fp8, w_eff, k_samp, ks_samp, s_scores,
-        q_fp8.stride(0), q_fp8.stride(1), w_eff.stride(0), k_samp.stride(0), s_scores.stride(0),
-        Q, n_samp, 0, 0, IS_CAUSAL=False, H=H, D=D, BLOCK_Q=BLOCK_Q_S, BLOCK_K=BLOCK_K_S,
+        q_arg, w_eff, k_samp, ks_samp, s_scores,
+        q_arg.stride(0), q_arg.stride(1), w_eff.stride(0), k_samp.stride(0), s_scores.stride(0),
+        Q, n_samp, 0, 0, *samp_extra, *q_extra, IS_CAUSAL=False, PHASE=(phase is not None),
+        INV_SQRT_D=1.0 / (D ** 0.5),
+        BITS=(12 if phase is None else phase[2].bits),
+        H=H, D=D, BLOCK_Q=BLOCK_Q_S, BLOCK_K=BLOCK_K_S,
         num_warps=4, num_stages=2,
     )
     if causal_base is not None:
@@ -853,11 +1005,13 @@ def _score_and_topk_stripe_compact(
     cand_cnt = torch.zeros((Q,), dtype=torch.int32, device=dev)
     BLOCK_Q_C, BLOCK_K_C = 64, 64
     _dsa_score_compact_tc_kernel[(triton.cdiv(Q, BLOCK_Q_C), triton.cdiv(n_keys, BLOCK_K_C))](
-        q_fp8, w_eff, k_fp8, ks_cache[:n_keys], tau,
+        q_arg, w_eff, k_arg, ks_cache[:n_keys], tau,
         cand_sc, cand_id, cand_cnt,
-        q_fp8.stride(0), q_fp8.stride(1), w_eff.stride(0), k_fp8.stride(0), cand_sc.stride(0),
-        Q, n_keys, q_start, 0 if causal_base is None else int(causal_base),
-        CAP=cap, IS_CAUSAL=(causal_base is not None), H=H, D=D, BLOCK_Q=BLOCK_Q_C, BLOCK_K=BLOCK_K_C,
+        q_arg.stride(0), q_arg.stride(1), w_eff.stride(0), k_arg.stride(0), cand_sc.stride(0),
+        Q, n_keys, q_start, 0 if causal_base is None else int(causal_base), *extra, *q_extra,
+        CAP=cap, IS_CAUSAL=(causal_base is not None), PHASE=(phase is not None), INV_SQRT_D=1.0 / (D ** 0.5),
+        BITS=(12 if phase is None else phase[2].bits),
+        H=H, D=D, BLOCK_Q=BLOCK_Q_C, BLOCK_K=BLOCK_K_C,
         num_warps=4, num_stages=2,
     )
 
@@ -874,11 +1028,18 @@ def _score_and_topk_stripe_compact(
         q_bad = q_u8.index_select(0, bad_rows).contiguous()
         w_bad = w_eff.index_select(0, bad_rows).contiguous()
         scores_b = torch.empty((nb, n_keys), dtype=torch.float32, device=dev)
-        qb_fp8 = q_bad.view(torch.float8_e4m3fn)
-        _dsa_score_stripe_tc_kernel[(triton.cdiv(nb, 64), triton.cdiv(n_keys, 64))](
-            qb_fp8, w_bad, k_fp8, ks_cache[:n_keys], scores_b,
-            qb_fp8.stride(0), qb_fp8.stride(1), w_bad.stride(0), k_fp8.stride(0), scores_b.stride(0),
-            nb, n_keys, 0, 0, IS_CAUSAL=False, H=H, D=D, BLOCK_Q=64, BLOCK_K=64,
+        if phase is None:
+            qb_arg, qb_extra = q_bad.view(torch.float8_e4m3fn), None
+        else:
+            qbt, qbb = phase_index_queries(q_bad, phase[2])
+            qb_arg, qb_extra = qbt, (qbt, qbb)
+        _dsa_score_stripe_tc_kernel[(triton.cdiv(nb, 64), triton.cdiv(n_keys, BLOCK_K_C))](
+            qb_arg, w_bad, k_arg, ks_cache[:n_keys], scores_b,
+            qb_arg.stride(0), qb_arg.stride(1), w_bad.stride(0), k_arg.stride(0), scores_b.stride(0),
+            nb, n_keys, 0, 0, *extra, *(qb_extra if qb_extra is not None else (qb_arg, w_bad)),
+            IS_CAUSAL=False, PHASE=(phase is not None), INV_SQRT_D=1.0 / (D ** 0.5),
+            BITS=(12 if phase is None else phase[2].bits),
+            H=H, D=D, BLOCK_Q=64, BLOCK_K=BLOCK_K_C,
             num_warps=4, num_stages=2,
         )
         if causal_base is not None:
@@ -891,15 +1052,15 @@ def _score_and_topk_stripe_compact(
     return out
 
 
-def dsa_select_chunk(
+def _dsa_select_chunk_fp8(
     q_u8: torch.Tensor,
     w_eff: torch.Tensor,
     k_cache: torch.Tensor,
     ks_cache: torch.Tensor,
     start: int,
     topk: int,
-    *,
     stripe: int = 512,
+    phase: tuple | None = None,
 ) -> torch.Tensor:
     """Exact causal top-k selection for a prompt chunk `[T, H, D]` starting at `start` (bounded memory)."""
     T = int(q_u8.shape[0])
@@ -918,10 +1079,17 @@ def dsa_select_chunk(
     # Pre-pack strided sample ONCE across the entire chunk for threshold proposals
     use_compact = HAVE_TRITON and q_u8.is_cuda
     k_samp_cache = None
+    phase_samp = None
     if use_compact and total_keys >= 16384:
         stride_s = 16 if total_keys < 98304 else 32
-        k_fp8_all = k_cache[:total_keys].view(torch.float8_e4m3fn)
-        k_samp_cache = (stride_s, k_fp8_all[::stride_s].contiguous(), ks_cache[:total_keys:stride_s].contiguous())
+        if phase is None:
+            k_fp8_all = k_cache[:total_keys].view(torch.float8_e4m3fn)
+            k_samp_cache = (stride_s, k_fp8_all[::stride_s].contiguous(), ks_cache[:total_keys:stride_s].contiguous())
+        else:
+            p_s = phase[0][:total_keys:stride_s].contiguous()
+            r_s = phase[1][:total_keys:stride_s].contiguous()
+            k_samp_cache = (stride_s, p_s, r_s)
+            phase_samp = (p_s, r_s, phase[2])
 
     for q0 in range(0, T, stripe):
         q1 = min(q0 + stripe, T)
@@ -941,6 +1109,8 @@ def dsa_select_chunk(
                 causal_base=start,
                 q_start=q0,
                 k_samp_cache=k_samp_cache,
+                phase=phase,
+                phase_samp=phase_samp,
             )
         else:
             out[q0:q1] = _score_and_topk_stripe(
@@ -952,8 +1122,38 @@ def dsa_select_chunk(
                 topk,
                 causal_base=start,
                 q_start=q0,
+                phase=phase,
             )
     return out
+
+
+def dsa_select_chunk(
+    q_u8: torch.Tensor,
+    w_eff: torch.Tensor,
+    k_cache: torch.Tensor,
+    ks_cache: torch.Tensor,
+    start: int,
+    topk: int,
+    *,
+    stripe: int = 512,
+    phase: tuple | None = None,
+) -> torch.Tensor:
+    """Exact causal top-k selection for a prompt chunk `[T, H, D]` starting at `start`.
+
+    `phase=(packed, rms, codec)`: the indexer's keys are packed rows. On CUDA the chunk's keys are
+    decoded once into a transient FP8 buffer and the ordinary scorers run on it: decoding inside
+    the scorer would repeat the work for every block of queries and cost several times the scan.
+    """
+    if phase is not None and HAVE_TRITON and q_u8.is_cuda and int(start) + int(q_u8.shape[0]) > topk:
+        from tools.k_phase_mqa import phase_decode_rows
+
+        packed, rms, codec = phase
+        total = int(start) + int(q_u8.shape[0])
+        rows = torch.arange(total, device=q_u8.device)
+        kd = phase_decode_rows(packed[:total], rms[:total], rows, codec.D, codec)
+        k_fp8, k_sc = quantize_fp8_ue8m0_rows(kd)
+        return _dsa_select_chunk_fp8(q_u8, w_eff, k_fp8, k_sc, start, topk, stripe)
+    return _dsa_select_chunk_fp8(q_u8, w_eff, k_cache, ks_cache, start, topk, stripe, phase)
 
 
 def dsa_select_rows(
@@ -966,6 +1166,7 @@ def dsa_select_rows(
     topk: int,
     *,
     k_bucket: int | None = None,
+    phase: tuple | None = None,
 ) -> torch.Tensor:
     """Exact row-invariant top-k selection for decode (`M=1`) and verify trees (`M<=64`).
 
@@ -1008,27 +1209,39 @@ def dsa_select_rows(
         ranks = torch.empty((M, K_B), dtype=torch.int64, device=dev)
         cand_ids = torch.empty((M, K_B), dtype=torch.int32, device=dev)
         BLOCK_K = 64
-        q_fp8 = q_u8.view(torch.float8_e4m3fn)
-        k_fp8 = k_cache.view(torch.float8_e4m3fn)
+        if phase is None:
+            q_arg = q_u8.view(torch.float8_e4m3fn)
+            q_extra = (q_arg, w_eff)                      # placeholders for the packed frame's query + bias
+            k_arg = k_cache.view(torch.float8_e4m3fn)
+            extra = (ks_cache,) * 6
+        else:
+            qt, bias = phase_index_queries(q_u8, phase[2])
+            q_arg, q_extra = qt, (qt, bias)
+            k_arg = phase[0]
+            extra = _phase_ptrs(phase)
         _dsa_score_rows_tree_kernel[(M, triton.cdiv(K_B, BLOCK_K))](
-            q_fp8,
+            q_arg,
             w_eff,
-            k_fp8,
+            k_arg,
             ks_cache,
             ctl_c,
             anc_c,
             ranks,
             cand_ids,
-            q_fp8.stride(0),
-            q_fp8.stride(1),
+            q_arg.stride(0),
+            q_arg.stride(1),
             w_eff.stride(0),
-            k_fp8.stride(0),
+            k_arg.stride(0),
             ctl_c.stride(0),
             anc_c.stride(0),
             ranks.stride(0),
             cand_ids.stride(0),
             K_B,
+            *extra,
+            *q_extra,
             TOPK=topk,
+            PHASE=(phase is not None),
+            INV_SQRT_D=1.0 / (D ** 0.5), BITS=(12 if phase is None else phase[2].bits),
             H=H,
             D=D,
             BLOCK_K=BLOCK_K,
@@ -1062,8 +1275,12 @@ def dsa_select_rows(
     # Score committed prefix `[0 .. Lt)` in one pass across all M rows
     if Lt > 0:
         qf = q_u8.view(torch.float8_e4m3fn).float()
-        kf = k_cache[:Lt].view(torch.float8_e4m3fn).float()
-        pref_scores = torch.einsum("qhn,qh->qn", F.relu(torch.einsum("qhd,nd->qhn", qf, kf)), w_eff) * ks_cache[:Lt].unsqueeze(0)
+        if phase is None:
+            kf = k_cache[:Lt].view(torch.float8_e4m3fn).float()
+            pref_scores = torch.einsum("qhn,qh->qn", F.relu(torch.einsum("qhd,nd->qhn", qf, kf)), w_eff) * ks_cache[:Lt].unsqueeze(0)
+        else:
+            kf = phase[2].decode_k(phase[0][:Lt], phase[1][:Lt], torch.float32)
+            pref_scores = torch.einsum("qhn,qh->qn", F.relu(torch.einsum("qhd,nd->qhn", qf, kf)), w_eff)
     else:
         pref_scores = torch.empty((M, 0), dtype=torch.float32, device=dev)
 
@@ -1074,8 +1291,12 @@ def dsa_select_rows(
         n_anc = vis - Lt
         if n_anc > 0:
             anc_ids = anc[m, :n_anc].to(torch.long) if anc is not None else torch.arange(Lt, Lt + n_anc, dtype=torch.long, device=dev)
-            ka = k_cache.index_select(0, anc_ids).view(torch.float8_e4m3fn).float()
-            ksa = ks_cache.index_select(0, anc_ids)
+            if phase is None:
+                ka = k_cache.index_select(0, anc_ids).view(torch.float8_e4m3fn).float()
+                ksa = ks_cache.index_select(0, anc_ids)
+            else:
+                ka = phase[2].decode_k(phase[0].index_select(0, anc_ids), phase[1].index_select(0, anc_ids), torch.float32)
+                ksa = 1.0
             sa = torch.einsum("hn,h->n", F.relu(torch.einsum("hd,nd->hn", qf_all[m], ka)), w_eff[m]) * ksa
             all_sc = torch.cat((pref_scores[m], sa), dim=0)
             all_ids = torch.cat((torch.arange(Lt, dtype=torch.int32, device=dev), anc_ids.to(torch.int32)), dim=0)

@@ -1,17 +1,28 @@
-"""`index.dsa`: token-level FP8 DSA lightning indexer op (NoPE, causal + tree-ancestry top-k).
+"""`index.dsa`: token-level DSA lightning indexer op (NoPE, causal + tree-ancestry top-k).
 
 Declares per-layer position-indexed views:
   - `dsa.k.<layer>`:  `[ROWS, head_dim]` `uint8` (FP8 E4M3 codes)
   - `dsa.ks.<layer>`: `[ROWS]` `float32` (upward power-of-two UE8M0 scale per token)
+
+With `NEMOCHONK_DSA_KV=phase3` (or `TANDEM_ENGINE_NEMOCHONK_DSA_KV`) the indexer keys are packed
+with the PhaseAttn-style codec at 3 bits an element, the paper's threshold for the indexer:
+`dsa.k.<layer>` `[ROWS, 48]` uint8 codes, `dsa.kr.<layer>` `[ROWS, 1]` fp16 row scales, and the
+gauge in a section `dsa.gauge.<layer>` `[2, head_dim]` so it travels with the rows. The scoring
+kernels decode the rows they read.
 """
 
 from __future__ import annotations
 
+import os
+import weakref
+from collections import OrderedDict
+
 import torch
 import torch.nn.functional as F
 
-from engine.methods.ops.base import ROWS, Op, Props, StateDecl, Step, View, check_regime, composite
+from engine.methods.ops.base import ROWS, Op, Props, Section, StateDecl, Step, View, check_regime, composite
 from engine.methods.ops.registry import register
+from tools.phase_kv import PhaseCodec, row_bytes
 
 
 @register
@@ -35,6 +46,7 @@ class IndexDSA(Op):
         topk: int = 2048,
         eps: float = 1e-6,
         slot_col: str = "slot",
+        kv_format: str | None = None,
     ):
         self.layer = int(layer)
         self.q_in_w, self.q_in_b = q_input_norm_w, q_input_norm_b
@@ -47,7 +59,22 @@ class IndexDSA(Op):
         self.slot_col = slot_col
         self.k_name = f"dsa.k.{self.layer}"
         self.ks_name = f"dsa.ks.{self.layer}"
+        self.kr_name = f"dsa.kr.{self.layer}"
+        self.g_name = f"dsa.gauge.{self.layer}"
         self.cls_key = "dsa"
+        fmt = kv_format if kv_format is not None else (
+            os.environ.get("TANDEM_ENGINE_NEMOCHONK_DSA_KV") or os.environ.get("NEMOCHONK_DSA_KV", ""))
+        if fmt not in ("", "fp8", "phase3"):
+            raise ValueError(f"NEMOCHONK_DSA_KV {fmt!r}: one of fp8, phase3")
+        if fmt == "phase3" and self.D % 8:
+            raise ValueError(f"phase3 packs 12-bit codes two at a time: head_dim must be a multiple of 8, got {self.D}")
+        self.kv_format = fmt or "fp8"
+        self.packed = self.kv_format == "phase3"
+        self._codecs: "OrderedDict[int, tuple[object, PhaseCodec]]" = OrderedDict()
+        self._shared: tuple | None = None
+        if self.packed:
+            print(f"[dsa] layer {self.layer}: packed indexer keys {self.kv_format} "
+                  f"({row_bytes(self.kv_format, self.D)} B/token)", flush=True)
 
     def ctx_class(self, rows: int, cap: int) -> int:
         """Bucket key count for CUDA-graph-capturable row selection (0 = bypass when rows <= topk)."""
@@ -74,6 +101,14 @@ class IndexDSA(Op):
         return out
 
     def state(self, cap: int) -> StateDecl:
+        if self.packed:
+            return StateDecl(
+                views=(
+                    View(self.k_name, (ROWS, row_bytes(self.kv_format, self.D)), torch.uint8),
+                    View(self.kr_name, (ROWS, 1), torch.float16),
+                ),
+                sections=(Section(self.g_name, (2, self.D), torch.float32),),
+            )
         return StateDecl(
             views=(
                 View(self.k_name, (ROWS, self.D), torch.uint8),
@@ -85,7 +120,8 @@ class IndexDSA(Op):
         return (self.slot_col, "ctl", "anc")
 
     def commit_step(self) -> Step:
-        k_name, ks_name = self.k_name, self.ks_name
+        k_name, ks_name, kr_name = self.k_name, self.ks_name, self.kr_name
+        packed = self.packed
 
         def run(cctx):
             if not cctx.moved:
@@ -93,7 +129,10 @@ class IndexDSA(Op):
             st, d = cctx.state, cctx.d
             src, dst = d["src"], d["dst"]
             st[k_name].index_copy_(0, dst, st[k_name].index_select(0, src))
-            st[ks_name].index_copy_(0, dst, st[ks_name].index_select(0, src))
+            if packed:
+                st[kr_name].index_copy_(0, dst, st[kr_name].index_select(0, src))
+            else:
+                st[ks_name].index_copy_(0, dst, st[ks_name].index_select(0, src))
 
         return Step(
             self.name,
@@ -105,6 +144,55 @@ class IndexDSA(Op):
             lanes="each",
             scalars={"layer": self.layer},
         )
+
+    def _codec_for(self, st, device, eager: bool) -> PhaseCodec:
+        """The codec of a sequence state; its keys-only gauge is re-read from the state on every
+        call (a device-to-device copy, safe inside a capture). Only the eager prefill reads the
+        section on the host, to tell a restored state from a fresh one."""
+        key = id(st)
+        hit = self._codecs.get(key)
+        if hit is not None and hit[0]() is st:
+            codec = hit[1]
+            self._codecs.move_to_end(key)
+        else:
+            if self._shared is None:
+                proto = PhaseCodec(self.kv_format, self.D, device=device)
+                self._shared = (proto.rh, proto.cb, proto.cb_n2, proto.hadamard, proto.signs)
+                codec = proto
+            else:
+                codec = PhaseCodec(self.kv_format, self.D, device=device, shared=self._shared)
+            try:
+                ref = weakref.ref(st)
+            except TypeError:
+                ref = (lambda s=st: s)
+            self._codecs[key] = (ref, codec)
+            while len(self._codecs) > 32:
+                self._codecs.popitem(last=False)
+        g = st[self.g_name]
+        codec.load_gauge(g)
+        if eager and not bool(g[1].abs().sum() > 0):
+            codec.reset()
+        return codec
+
+    def _write_packed(self, st, k_raw: torch.Tensor, slots, eager: bool, start: int) -> PhaseCodec:
+        """Normalize the new indexer keys, pack them with the state's codec and scatter them."""
+        from tools.k_dsa import layernorm_rows
+
+        codec = self._codec_for(st, k_raw.device, eager)
+        if k_raw.shape[0] == 0:
+            return codec
+        kn = layernorm_rows(k_raw, self.k_w, self.k_b, self.eps)
+        if eager and start == 0:
+            st[self.g_name].zero_()                 # a new sequence in this state: fit its own gauge
+            codec.reset()
+        if not codec.fitted:
+            codec.fit(kn.float())
+            codec.store_gauge(st[self.g_name])
+        pk, pr = codec.encode_k(kn, check=eager)
+        idx = slots.to(torch.long)
+        st[self.k_name].index_copy_(0, idx, pk)
+        st[self.kr_name].index_copy_(0, idx, pr)
+        return codec
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)
@@ -125,8 +213,9 @@ class IndexDSA(Op):
         q_in_w, q_in_b = self.q_in_w, self.q_in_b
         k_w, k_b = self.k_w, self.k_b
         H, D, topk, eps = self.H, self.D, self.topk, self.eps
-        k_name, ks_name, slot_col = self.k_name, self.ks_name, self.slot_col
+        k_name, ks_name, kr_name, slot_col = self.k_name, self.ks_name, self.kr_name, self.slot_col
         is_chunk = regime == "chunk"
+        packed = self.packed
 
         cls_key = self.cls_key
         ctx_class = self.ctx_class
@@ -160,6 +249,33 @@ class IndexDSA(Op):
         def select_fn(ctx, q_u8, w_eff, k_raw):
             M_tot = k_raw.shape[0]
             parts = ctx.parts
+            if packed:
+                out = torch.full((M_tot, topk), -1, dtype=torch.int32, device=k_raw.device)
+                for part in parts:
+                    sl = part.sl
+                    st = part.state
+                    slots = (
+                        torch.arange(part.start, part.start + part.M, dtype=torch.long, device=k_raw.device)
+                        if is_chunk
+                        else part.d[slot_col]
+                    )
+                    codec = self._write_packed(st, k_raw[sl], slots, is_chunk, int(part.start))
+                    phase = (st[k_name], st[kr_name], codec)
+                    # the packed path has no per-row FP8 scale view: the row scales ride in `phase`
+                    if is_chunk:
+                        out[sl] = dsa_select_chunk(q_u8[sl], w_eff[sl], st[k_name], st[kr_name], int(part.start),
+                                                   topk, phase=phase)
+                        snap = getattr(ctx, "snap", None)
+                        if snap is not None:
+                            snap(part, (self.g_name,), st)
+                    else:
+                        out[sl] = dsa_select_rows(
+                            None if q_u8 is None else q_u8[sl],
+                            None if w_eff is None else w_eff[sl],
+                            st[k_name], st[kr_name], part.d["ctl"], part.d.get("anc"), topk,
+                            k_bucket=_part_bucket(part), phase=phase,
+                        )
+                return out
             if not is_chunk and 1 < len(parts) <= 8:
                 m0 = parts[0].M
                 if all(p.M == m0 for p in parts):
