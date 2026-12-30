@@ -37,6 +37,17 @@ Weight-format code in tools/ (the EXL3 and GGUF readers):
   format's constants as published in ggml (https://github.com/ggml-org/ggml), MIT License,
   Copyright (c) 2023-2024 The ggml authors.
 
+Packed KV cache for the sparse MQA layers (tools/phase_kv.py, engine/methods/ops/attn_sparse_mqa.py,
+2026-12-30):
+
+- PhaseAttn (https://github.com/jacksonjp0311-gif/phase-attn), MIT License, Copyright (c) 2026
+  James Jackson (PhaseAttn Contributors): the KV codec in tools/phase_kv.py was written for this
+  engine after that project's method (carrier subtraction, spectral water-filling weights, a
+  randomized Hadamard mix, a per-token scale and a 4-D Gaussian codebook with packed indices, the
+  gauge fitted causally on a sequence's first block); the packed-KV read and write paths in
+  engine/methods/ops/attn_sparse_mqa.py are this engine's own. The license text is
+  tools/phase_kv_LICENSE-MIT.txt.
+
 Drafter code in engine/drafters/ (the arithmetic was first adapted from these works, then
 rewritten in this repository with bit-identical outputs):
 

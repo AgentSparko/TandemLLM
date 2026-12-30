@@ -17,6 +17,54 @@ Mistral's NemoChonk-Nano-95B-A7B is a 100.2B multimodal mixture-of-experts model
 
 All shared engine additions live under `engine/methods/` and `tools/` without family-specific forks: `ResidualWide`, `MixGDP`, `IndexDSA`, `AttnSparseMQA`, `SequentialMTPHead`, `MXFP4MoEBank`, `Relu2Bank` with 1-CTA counting-sort grouping, split-V `dense_keyed_draws`, scalar-arg `Ptr8` multi-lane DSA/MQA kernels, and `bracket_args` tool-call parsing.
 
+### Packed KV formats for the sparse MQA layers
+
+`NEMOCHONK_SMQA_KV` (or `TANDEM_ENGINE_NEMOCHONK_SMQA_KV`) picks how the eight sparse MQA layers
+keep their K/V rows; `NEMOCHONK_DSA_KV` picks how the DSA indexer keeps its own keys.
+
+| knob | value | bytes a token (8 layers) | what |
+|-|-|-|-|
+| `NEMOCHONK_SMQA_KV` | `fp8` (default) | 4,224 | FP8 E4M3 per 128-group with fp32 scales |
+| | `bf16` | 8,448 | exact; the draft head's format |
+| | `phase2` | 1,056 | PhaseAttn-style: carrier subtraction, water-filling weights, randomized Hadamard, 2-bit 4-D Gaussian codebook, one fp16 scale a row |
+| | `phase15` | 800 | the same with a 1.5-bit codebook |
+| `NEMOCHONK_DSA_KV` | `fp8` (default) | 1,056 | the indexer's 128-wide keys in FP8 |
+| | `phase3` | 400 | the same codec at 3 bits, the paper's threshold for the indexer |
+
+The phase formats follow PhaseAttn (https://github.com/jacksonjp0311-gif/phase-attn, MIT; see
+NOTICE). The gauge (per-channel means and weights) is fitted on the first block of tokens of a
+sequence and kept in a section of the state, so it travels with the rows through the prefix cache;
+a prefill chunk reads its own rows exactly. The RoPE-unwinding step of the reference has no
+counterpart here: these layers are NoPE.
+
+Three Triton kernels serve the packed rows (`tools/k_phase_mqa.py`, `tools/k_dsa.py`):
+
+- A prefill chunk decodes the rows its queries selected, once, in one fused kernel (gather,
+  codebook lookup, row scale, Hadamard, weight and mean), and the ordinary kernel attends over them.
+- Decode and verify decode the selected rows inside the attention. The kernel is split over rows
+  (one program per query row and slice of 32 rows), scores the keys in their raw codebook frame
+  with the query brought into that frame, accumulates the values raw and applies the value gauge
+  once to the merged result. Every row is computed in the same operation order at any batch size,
+  which the load-time self-check requires of a verify block.
+- The indexer's scorer works the same way on packed keys for decode; a prompt chunk decodes its
+  keys once into a transient FP8 buffer and scans that.
+
+Measured on one DGX Spark (GB10) with `nemochonk-exl3-h2-mxfp4`: five passkeys planted in 255,535
+and 508,517 tokens of filler, thinking off, greedy. The per-token figure is the KV pool's peak
+committed bytes during the 512k run minus the 256k run, over the tokens between them.
+
+| format | 256k recall | 512k recall | KV a token | prefill 256k / 512k | decode at 256k, prose / code |
+|-|-|-|-|-|-|
+| `fp8` | 5/5 | 5/5 | 5.39 KB | 89.8 s / 190.7 s | 45.6 / 74.0 tok/s |
+| `phase2` | 5/5 | 5/5 | 2.21 KB | 104.1 s / 233.2 s | 47.7 / 76.6 tok/s |
+| `phase15` | 5/5 | 5/5 | 2.06 KB | 98.4 s / 207.0 s | 40.0 / 40.6 tok/s |
+| `phase2` + `phase3` indexer | 5/5 | 5/5 | 1.49 KB | 142.9 s / 284.1 s | 35.9 / 58.6 tok/s |
+
+With `phase2` decode runs at the FP8 path's speed and prefill costs 16–22 % more, the time spent
+decoding the rows a chunk selects. The `phase15` row was measured with the decode-rows kernel and
+the BF16 attention, before the decode-inside-attention kernel was added. The packed indexer is a
+memory trade: 0.7 KB a token less, 20–35 % slower in this implementation.
+
 ## Packs and collection
 
 All three packs are public on Hugging Face with no token needed in [one Hugging Face collection](https://huggingface.co/collections/0xBakeer/nemochonk-nano-95b-a7b-exl3-for-tandemllm-6b255072b7c63ab4a5b0a106) (`NemoChonk-Nano-95B-A7B: EXL3 for TandemLLM`). Each standalone pack bundles the non-expert base trunk, MTP weights, 30-layer Pixtral vision tower, tokenizer, EXL3 trunk, 5-bit EXL3 output head, 48k NVFP4 draft head, and EXL3 routed experts so TandemEngine auto-detects and loads it directly from `--model`.
