@@ -4,7 +4,7 @@ Declares per-layer position-indexed views:
   - `dsa.k.<layer>`:  `[ROWS, head_dim]` `uint8` (FP8 E4M3 codes)
   - `dsa.ks.<layer>`: `[ROWS]` `float32` (upward power-of-two UE8M0 scale per token)
 
-With `NEMOCHONK_DSA_KV=phase3` (or `TANDEM_ENGINE_NEMOCHONK_DSA_KV`) the indexer keys are packed
+With `kv_format="phase3"` the indexer keys are packed
 with the PhaseAttn-style codec at 3 bits an element, the paper's threshold for the indexer:
 `dsa.k.<layer>` `[ROWS, 48]` uint8 codes, `dsa.kr.<layer>` `[ROWS, 1]` fp16 row scales, and the
 gauge in a section `dsa.gauge.<layer>` `[2, head_dim]` so it travels with the rows. The scoring
@@ -13,7 +13,6 @@ kernels decode the rows they read.
 
 from __future__ import annotations
 
-import os
 import weakref
 from collections import OrderedDict
 
@@ -62,13 +61,12 @@ class IndexDSA(Op):
         self.kr_name = f"dsa.kr.{self.layer}"
         self.g_name = f"dsa.gauge.{self.layer}"
         self.cls_key = "dsa"
-        fmt = kv_format if kv_format is not None else (
-            os.environ.get("TANDEM_ENGINE_NEMOCHONK_DSA_KV") or os.environ.get("NEMOCHONK_DSA_KV", ""))
-        if fmt not in ("", "fp8", "phase3"):
-            raise ValueError(f"NEMOCHONK_DSA_KV {fmt!r}: one of fp8, phase3")
-        if fmt == "phase3" and self.D % 8:
-            raise ValueError(f"phase3 packs 12-bit codes two at a time: head_dim must be a multiple of 8, got {self.D}")
-        self.kv_format = fmt or "fp8"
+        fmt = (kv_format or "").strip().lower() or "fp8"
+        if fmt not in ("fp8", "phase3"):
+            raise ValueError(f"kv_format must be fp8 or phase3, got {fmt!r}")
+        if fmt == "phase3" and (self.D <= 0 or (self.D & (self.D - 1)) != 0 or self.D % 8):
+            raise ValueError(f"phase3 requires power-of-two head_dim multiple of 8, got {self.D}")
+        self.kv_format = fmt
         self.packed = self.kv_format == "phase3"
         self._codecs: "OrderedDict[int, tuple[object, PhaseCodec]]" = OrderedDict()
         self._shared: tuple | None = None
@@ -196,6 +194,9 @@ class IndexDSA(Op):
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)
+        if self.packed and device is not None and self._shared is None:
+            proto = PhaseCodec(self.kv_format, self.D, device=device)
+            self._shared = (proto.rh, proto.cb, proto.cb_n2, proto.hadamard, proto.signs)
         from tools.k_dsa import (
             dsa_bypass_rows_multi,
             dsa_prep_q,

@@ -105,12 +105,10 @@ def test_unknown_format_is_rejected():
         c.encode_k(bad)
 
 
-def test_the_gauge_travels_with_the_state(monkeypatch):
-    """Review finding: the gauge lived only in the op's memory, so rows restored into another
-    state (prefix cache, disk cache, spill, a side slot) were decoded under the wrong gauge. The
-    gauge is a section of the state now; a copied state must decode like the original."""
-    monkeypatch.setenv("NEMOCHONK_SMQA_KV", "phase2")
-    model = T._build_tiny_hybrid_model("cpu")
+def test_the_gauge_travels_with_the_state():
+    """The gauge is a section of the state so rows restored into another state (prefix cache,
+    disk cache, spill, a side slot) decode identically to the original."""
+    model = T._build_tiny_hybrid_model("cpu", smqa_kv="phase2")
     rt = T.Runtime(model, device="cpu", max_len=64)
     src = rt.new_state(64)
     prompt = [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4]
@@ -290,12 +288,10 @@ def test_phase_attend_gathers_exactly_the_selected_rows():
     assert torch.allclose(got_chunk.float(), ref.float(), atol=2e-2, rtol=2e-2)
 
 
-def test_a_restore_into_a_used_state_reloads_the_gauge(monkeypatch):
-    """Second review round: a codec that was already cached kept its old gauge when rows and gauge
-    were restored in place (the prefix cache on a used lane, a spill restore). The gauge is re-read
-    on every call now, so a state restored in place decodes like the state it was restored from."""
-    monkeypatch.setenv("NEMOCHONK_SMQA_KV", "phase2")
-    model = T._build_tiny_hybrid_model("cpu")
+def test_a_restore_into_a_used_state_reloads_the_gauge():
+    """A codec cached for a state re-reads the gauge on every call, so restoring another state
+    in place (prefix cache on a used lane, spill restore) decodes under the restored gauge."""
+    model = T._build_tiny_hybrid_model("cpu", smqa_kv="phase2")
     rt = T.Runtime(model, device="cpu", max_len=64)
     a, b = rt.new_state(64), rt.new_state(64)
     rt.prompt(a, [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4], head="last")      # gauge A
@@ -312,12 +308,8 @@ def test_a_restore_into_a_used_state_reloads_the_gauge(monkeypatch):
     assert float((x.float() - y.float()).abs().max()) < 0.02
 
 
-def _run(fmt, monkeypatch):
-    if fmt is None:
-        monkeypatch.delenv("NEMOCHONK_SMQA_KV", raising=False)
-    else:
-        monkeypatch.setenv("NEMOCHONK_SMQA_KV", fmt)
-    model = T._build_tiny_hybrid_model("cpu")
+def _run(fmt):
+    model = T._build_tiny_hybrid_model("cpu", smqa_kv=fmt)
     rt = T.Runtime(model, device="cpu", max_len=64)
     st = rt.new_state(64)
     prompt = [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4]
@@ -334,12 +326,12 @@ def _run(fmt, monkeypatch):
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
-def test_op_phase_kv_matches_fp8_within_quantization_noise(fmt, monkeypatch):
+def test_op_phase_kv_matches_fp8_within_quantization_noise(fmt):
     """End to end on the tiny hybrid model. Its weights are random, so there is no redundancy to
     absorb a 2-bit KV: the logits move by a few tenths (cosine about 0.97) where FP8 moves them by
     0.04. The real model's numbers are in the measurement report, not in this test."""
-    ref = _run(None, monkeypatch)
-    got = _run(fmt, monkeypatch)
+    ref = _run(None)
+    got = _run(fmt)
     for a, b, what in zip(ref[:4], got[:4], ("prompt", "decode", "verify", "decode-after-commit")):
         cos = float(torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0))
         assert cos > 0.90, (fmt, what, cos)
@@ -352,3 +344,260 @@ def test_op_phase_kv_matches_fp8_within_quantization_noise(fmt, monkeypatch):
     st = got[5]
     # the packed rows are really filled and the gauge is fitted
     assert int(st["smqa.k.1"][:12].sum()) > 0
+
+
+def test_nemochonk_kv_settings_wiring(monkeypatch):
+    """NEMOCHONK_SMQA_KV and NEMOCHONK_DSA_KV resolve through engine/settings.py in describe.py."""
+    from engine.models.nemochonk import describe as D
+    for var in ("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "QWEN38_NEMOCHONK_SMQA_KV",
+                "TANDEM_ENGINE_NEMOCHONK_DSA_KV", "QWEN38_NEMOCHONK_DSA_KV"):
+        monkeypatch.delenv(var, raising=False)
+    assert D._smqa_kv_format() is None
+    assert D._dsa_kv_format() is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2")
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_DSA_KV", "phase3")
+    assert D._smqa_kv_format() == "phase2"
+    assert D._dsa_kv_format() == "phase3"
+
+
+def test_short_and_unfitted_gauge_stay_finite():
+    """Single-token blocks stay neutral, short blocks shrink cleanly, and decoding an unfitted
+    zero-gauge state falls back to unit scale without NaNs or zero-collapsed rows."""
+    torch.manual_seed(13)
+    d = 256
+    c1 = PhaseCodec("phase2", d)
+    k1 = torch.randn(1, d) * 3.0 + 2.0
+    v1 = torch.randn(1, d) * 2.0 - 1.0
+    c1.fit(k1, v1)
+    assert torch.equal(c1.mu_k, torch.zeros(d))
+    assert torch.equal(c1.w_k, torch.ones(d))
+    assert torch.equal(c1.mu_v, torch.zeros(d))
+
+    c8 = PhaseCodec("phase2", d)
+    c8.fit(torch.randn(8, d) * 0.5 + 1.0, torch.randn(8, d) * 0.5)
+    assert torch.isfinite(c8.w_k).all() and float(c8.w_k.min()) >= 0.25 and float(c8.w_k.max()) <= 4.0
+
+    # Decode directly on an unfitted zero-gauge state (no prior chunk prefill)
+    model = T._build_tiny_hybrid_model("cpu", smqa_kv="phase2", dsa_kv="phase3")
+    rt = T.Runtime(model, device="cpu", max_len=32)
+    st = rt.new_state(32)
+    out = rt.decode(7, st)["logits"][0]
+    assert torch.isfinite(out.float()).all()
+    assert int(st["smqa.k.1"][0].abs().sum()) > 0
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA and Triton")
+def test_cuda_encode_matches_pytorch_and_is_row_invariant(fmt):
+    """Fused Triton row encode matches the PyTorch reference closely and produces bit-identical
+    packed bytes and scales for row 0 across any batch size M."""
+    from tools.k_phase_mqa import phase_encode_rows
+    torch.manual_seed(19)
+    dev = torch.device("cuda")
+    d = 128 if fmt == "phase3" else 256
+    codec = PhaseCodec(fmt, d, device=dev)
+    k = torch.randn(128, d, device=dev) * 0.5 + 0.8
+    v = torch.randn(128, d, device=dev) * 0.5 - 0.3
+    codec.fit(k, v)
+    x = torch.randn(32, d, device=dev, dtype=torch.bfloat16) * 0.5 + 0.8
+    pk_ref, pr_ref = codec._quantize(((x.float() - codec.mu_k) * codec.w_k) @ codec.rh, check=True)
+    pk_tr, pr_tr = phase_encode_rows(x, codec, which="k", check=True)
+    assert pk_tr is not None
+    # Reconstructed vectors match closely (rare boundary ties may pick an adjacent centroid)
+    dk_ref = codec.decode_k(pk_ref, pr_ref, torch.float32)
+    dk_tr = codec.decode_k(pk_tr, pr_tr, torch.float32)
+    assert float((dk_ref - dk_tr).norm() / dk_ref.norm()) < 1e-3
+    assert float((pr_ref.float() - pr_tr.float()).abs().max()) <= 1e-2
+    # Strict row-invariance across batch sizes
+    for m in (1, 2, 5, 17, 32):
+        p_m, r_m = codec.encode_k(x[:m], check=False)
+        assert torch.equal(p_m[0], pk_tr[0]), f"{fmt}: packed row 0 differs at M={m}"
+        assert torch.equal(r_m[0], pr_tr[0]), f"{fmt}: rms row 0 differs at M={m}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA and Triton")
+def test_cuda_phase_index_queries_and_dsa_rows_are_row_invariant():
+    """Packed DSA indexer query transform and row selection are bit-identical for row 0 at any M."""
+    import torch.nn.functional as F
+    from tools.k_dsa import dsa_select_rows, quantize_fp8_ue8m0_rows
+    from tools.k_phase_mqa import phase_index_queries
+    torch.manual_seed(23)
+    dev = torch.device("cuda")
+    d, h, n, topk = 128, 4, 4096, 256
+    keys = F.layer_norm(torch.randn(n, d, device=dev), (d,))
+    codec = PhaseCodec("phase3", d, device=dev)
+    codec.fit(keys[:2048])
+    pk, pr = codec.encode_k(keys)
+    q = torch.randn(16, h, d, device=dev) * 0.5
+    q_u8, _ = quantize_fp8_ue8m0_rows(q.reshape(-1, d))
+    q_u8 = q_u8.reshape(16, h, d)
+    w_eff = torch.rand(16, h, device=dev) + 0.1
+
+    qt1, b1 = phase_index_queries(q_u8[:1], codec)
+    for m in (2, 5, 16):
+        qtm, bm = phase_index_queries(q_u8[:m], codec)
+        assert torch.equal(qtm[0], qt1[0]), f"phase_index_queries qt[0] differs at M={m}"
+        assert torch.equal(bm[0], b1[0]), f"phase_index_queries bias[0] differs at M={m}"
+
+    lt = n - 2
+    ctl = torch.tensor([[lt + 2, lt]] * 16, device=dev, dtype=torch.int32)
+    anc = torch.tensor([[lt, lt + 1]] * 16, device=dev, dtype=torch.int32)
+    ref0 = dsa_select_rows(q_u8[:1], w_eff[:1], pk, pr, ctl[:1], anc[:1], topk, k_bucket=n, phase=(pk, pr, codec))[0]
+    for m in (2, 5, 16):
+        got = dsa_select_rows(q_u8[:m], w_eff[:m], pk, pr, ctl[:m], anc[:m], topk, k_bucket=n, phase=(pk, pr, codec))
+        assert torch.equal(got[0], ref0), f"dsa_select_rows row 0 differs at M={m}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA and Triton")
+def test_cuda_quant_fp8_rows_kernel_matches_reference():
+    """Triton UE8M0 FP8 row quantizer matches the PyTorch reference bit-identically, including zeros."""
+    from tools.k_dsa import quantize_fp8_ue8m0_rows, ue8m0_ceil_scale
+    torch.manual_seed(29)
+    dev = torch.device("cuda")
+    x = torch.randn(37, 128, device=dev, dtype=torch.bfloat16) * 3.0
+    x[0].zero_()
+    x[1] = 1e-12
+    q_tr, s_tr = quantize_fp8_ue8m0_rows(x)
+    xf = x.float()
+    s_ref = ue8m0_ceil_scale(xf.abs().amax(dim=-1))
+    inv = torch.where(s_ref == 0.0, torch.zeros_like(s_ref), 1.0 / s_ref)
+    q_ref = (xf * inv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(s_tr, s_ref)
+    assert torch.equal(q_tr, q_ref)
+    # Empty batch guard
+    qe, se = quantize_fp8_ue8m0_rows(x[:0])
+    assert qe.shape == (0, 128) and se.shape == (0,)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA and Triton")
+def test_cuda_decode_tile_clamps_zero_weight_and_graphs_capture():
+    """_decode_tile clamps zero weights (never NaN), and packed SMQA + DSA decode captures in a CUDA graph."""
+    from tools.k_phase_mqa import phase_decode_rows
+    dev = torch.device("cuda")
+    codec = PhaseCodec("phase2", 256, device=dev)
+    codec.mu_k = torch.zeros(256, device=dev)
+    codec.w_k = torch.zeros(256, device=dev)
+    pk = torch.zeros((4, codec.n_bytes), dtype=torch.uint8, device=dev)
+    pr = torch.ones((4, 1), dtype=torch.float16, device=dev)
+    out = phase_decode_rows(pk, pr, torch.arange(4, device=dev), 256, codec, which="k")
+    assert out is not None and torch.isfinite(out.float()).all()
+
+    # End-to-end CUDA decode + verify + CUDA graph replay on tiny hybrid model with phase2 + phase3
+    model = T._build_tiny_hybrid_model("cuda", smqa_kv="phase2", dsa_kv="phase3")
+    rt = T.Runtime(model, device="cuda", max_len=64)
+    st = rt.new_state(64)
+    rt.prompt(st, [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4], head="last")
+    # Verify row-0 bit-exact match between decode and verify on identical states
+    st2 = rt.new_state(64)
+    st2.restore(st.clone())
+    for (_, ts, _), (_, td, _) in zip(st.views(), st2.views()):
+        td[: int(st.length)].copy_(ts[: int(st.length)])
+    st2.length = st.length
+    d_logits = rt.decode(10, st)["logits"][0].clone()
+    v_logits = rt.verify([10, 20, 30, 40], [-1, 0, 1, 0], st2)["logits"][0].clone()
+    assert torch.isfinite(d_logits.float()).all()
+    assert torch.equal(d_logits, v_logits), "verify row 0 must match decode bit-identically with phase2+phase3"
+
+    # Multi-lane verify_multi matches single-lane verify bit-identically
+    st_a = rt.new_state(64)
+    st_b = rt.new_state(64)
+    rt.prompt(st_a, [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4], head="last")
+    rt.prompt(st_b, [7, 9, 13, 21, 34, 55, 89, 12, 6, 44, 23, 1], head="last")
+    lone_a = rt.verify([10, 20, 30], [-1, 0, 1], st_a)["logits"].clone()
+    lone_b = rt.verify([15, 25, 35], [-1, 0, 1], st_b)["logits"].clone()
+    joint_a, joint_b = rt.verify_multi([([10, 20, 30], [-1, 0, 1], st_a), ([15, 25, 35], [-1, 0, 1], st_b)])
+    assert torch.equal(joint_a["logits"], lone_a)
+    assert torch.equal(joint_b["logits"], lone_b)
+
+    # CUDA graph capture and replay of packed decode and verify (zero host sync)
+    from engine.methods.passes.graphs import GraphCache
+    from engine.models.graph_set import GraphSet
+    gc = GraphCache(GraphSet(), backend=rt.backend)
+    st_g = rt.new_state(64)
+    st_e = rt.new_state(64)
+    rt.prompt(st_g, [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4], head="last")
+    rt.prompt(st_e, [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4], head="last")
+    for tok in (10, 22):
+        g_d = rt.decode(tok, st_g, graphs=gc)["logits"][0].clone()
+        st_g.length += 1
+        e_d = rt.decode(tok, st_e)["logits"][0].clone()
+        st_e.length += 1
+        assert torch.equal(g_d, e_d), f"CUDA-graphed phase2+phase3 decode differs on tok {tok}"
+    g_v = rt.verify([30, 40, 50], [-1, 0, 1], st_g, graphs=gc)["logits"].clone()
+    e_v = rt.verify([30, 40, 50], [-1, 0, 1], st_e)["logits"].clone()
+    assert torch.equal(g_v, e_v), "CUDA-graphed phase2+phase3 verify must match eager bit-identically"
+    assert gc.captures >= 2
+
+
+
+def test_pack_unpack_empty_rows():
+    """pack6/unpack6/pack12/unpack12 handle 0-row tensors cleanly on CPU."""
+    from tools.phase_kv import pack12, unpack12
+    z6 = torch.empty((0, 64), dtype=torch.int64)
+    p6 = pack6(z6)
+    assert p6.shape == (0, 48) and unpack6(p6, 64).shape == (0, 64)
+    z12 = torch.empty((0, 32), dtype=torch.int64)
+    p12 = pack12(z12)
+    assert p12.shape == (0, 48) and unpack12(p12, 32).shape == (0, 32)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA and Triton")
+def test_cuda_cold_warmups0_graph_capture_and_inplace_gauge_restore_and_strided_w():
+    """Cold warmups=0 CUDA graph capture succeeds without H2D copies, in-place gauge restore
+    between replayed graphs matches eager bit-identically, and non-contiguous w_eff works."""
+    import torch.nn.functional as F
+    from engine.methods.passes.graphs import GraphCache
+    from engine.models.graph_set import GraphSet
+    from tools.k_dsa import dsa_select_rows, quantize_fp8_ue8m0_rows
+
+    # 1. Cold warmups=0 graph capture on a brand-new model (no prior eager calls!)
+    model_cold = T._build_tiny_hybrid_model("cuda", smqa_kv="phase2", dsa_kv="phase3")
+    rt_cold = T.Runtime(model_cold, device="cuda", max_len=64)
+    gc_cold = GraphCache(GraphSet(), warmups=0, backend=rt_cold.backend)
+    st_cold = rt_cold.new_state(64)
+    out_cold = rt_cold.decode(7, st_cold, graphs=gc_cold)["logits"][0].clone()
+    assert torch.isfinite(out_cold.float()).all()
+
+    # 2. In-place state+gauge restore into a lane with an already-captured CUDA graph
+    model = T._build_tiny_hybrid_model("cuda", smqa_kv="phase15", dsa_kv="phase3")
+    rt = T.Runtime(model, device="cuda", max_len=64)
+    gc = GraphCache(GraphSet(), backend=rt.backend)
+    st_a, st_b = rt.new_state(64), rt.new_state(64)
+    rt.prompt(st_a, [3, 17, 5, 42, 11, 29, 8, 63, 2, 19, 71, 4], head="last")
+    rt.prompt(st_b, [7, 9, 13, 21, 34, 55, 89, 12, 6, 44, 23, 1], head="last")
+    assert not torch.equal(st_a["smqa.gauge.1"], st_b["smqa.gauge.1"])
+    _ = rt.decode(10, st_a, graphs=gc)
+    caps_before = gc.captures
+    st_a.restore(st_b.clone())
+    for (_, ts, _), (_, td, _) in zip(st_b.views(), st_a.views()):
+        td[: int(st_b.length)].copy_(ts[: int(st_b.length)])
+    st_a.length = st_b.length
+    got_g = rt.decode(10, st_a, graphs=gc)["logits"][0].clone()
+    assert gc.captures == caps_before
+    want_e = rt.decode(10, st_b)["logits"][0].clone()
+    assert torch.equal(got_g, want_e), "replayed graph must use the in-place restored gauge"
+
+    # 3. Non-contiguous w_eff in dsa_select_rows(..., phase=...)
+    torch.manual_seed(31)
+    dev = torch.device("cuda")
+    d, h, n, topk = 128, 4, 2048, 128
+    keys = F.layer_norm(torch.randn(n, d, device=dev), (d,))
+    codec = PhaseCodec("phase3", d, device=dev)
+    codec.fit(keys[:1024])
+    pk, pr = codec.encode_k(keys)
+    q = torch.randn(4, h, d, device=dev) * 0.5
+    q_u8, _ = quantize_fp8_ue8m0_rows(q.reshape(-1, d))
+    q_u8 = q_u8.reshape(4, h, d)
+    w_pad = torch.rand(4, h * 2, device=dev) + 0.1
+    w_strided = w_pad[:, :h]
+    w_contig = w_strided.contiguous()
+    lt = n - 2
+    ctl = torch.tensor([[lt + 2, lt]] * 4, device=dev, dtype=torch.int32)
+    anc = torch.tensor([[lt, lt + 1]] * 4, device=dev, dtype=torch.int32)
+    r1 = dsa_select_rows(q_u8, w_contig, pk, pr, ctl, anc, topk, k_bucket=n, phase=(pk, pr, codec))
+    r2 = dsa_select_rows(q_u8, w_strided, pk, pr, ctl, anc, topk, k_bucket=n, phase=(pk, pr, codec))
+    assert torch.equal(r1, r2), "non-contiguous w_eff must not corrupt bias indexing"
+
+if __name__ == "__main__":
+    from scriptmode import run_pytest
+    run_pytest(__file__)

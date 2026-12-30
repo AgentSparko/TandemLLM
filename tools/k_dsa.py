@@ -53,6 +53,8 @@ def quantize_fp8_ue8m0_rows(
         m, d = int(x.shape[0]), int(x.shape[1])
         q = torch.empty((m, d), dtype=torch.uint8, device=x.device)
         sc = torch.empty((m,), dtype=torch.float32, device=x.device)
+        if m == 0:
+            return q, sc
         _quant_fp8_rows_kernel[(m,)](
             x, q.view(torch.float8_e4m3fn), sc, x.stride(0), q.stride(0), m,
             D=d, BLOCK_D=triton.next_power_of_2(d), num_warps=4,
@@ -98,10 +100,9 @@ if HAVE_TRITON:
         N_KEYS,
         q_start,
         causal_base,
-        kr_ptr, cb_ptr, h_ptr, s_ptr, kw_ptr, km_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
+        kr_ptr, cb_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
         IS_CAUSAL: tl.constexpr,
         PHASE: tl.constexpr,
-        INV_SQRT_D: tl.constexpr,
         BITS: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
@@ -159,7 +160,7 @@ if HAVE_TRITON:
                 q1 = tl.load(qbase + (qb * 4 + 1)[None, :], mask=q_mask[:, None], other=0.0)
                 q2 = tl.load(qbase + (qb * 4 + 2)[None, :], mask=q_mask[:, None], other=0.0)
                 q3 = tl.load(qbase + (qb * 4 + 3)[None, :], mask=q_mask[:, None], other=0.0)
-                bh = tl.load(bias_ptr + offs_q * stride_wm + h, mask=q_mask, other=0.0).to(tl.float32)
+                bh = tl.load(bias_ptr + offs_q * H + h, mask=q_mask, other=0.0).to(tl.float32)
                 dot = (tl.dot(q0, tl.trans(y0), out_dtype=tl.float32) + tl.dot(q1, tl.trans(y1), out_dtype=tl.float32)
                        + tl.dot(q2, tl.trans(y2), out_dtype=tl.float32) + tl.dot(q3, tl.trans(y3), out_dtype=tl.float32)
                        + bh[:, None])
@@ -201,11 +202,10 @@ if HAVE_TRITON:
         N_KEYS,
         q_start,
         causal_base,
-        kr_ptr, cb_ptr, h_ptr, s_ptr, kw_ptr, km_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
+        kr_ptr, cb_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
         CAP: tl.constexpr,
         IS_CAUSAL: tl.constexpr,
         PHASE: tl.constexpr,
-        INV_SQRT_D: tl.constexpr,
         BITS: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
@@ -256,7 +256,7 @@ if HAVE_TRITON:
                 q1 = tl.load(qbase + (qb * 4 + 1)[None, :], mask=q_mask[:, None], other=0.0)
                 q2 = tl.load(qbase + (qb * 4 + 2)[None, :], mask=q_mask[:, None], other=0.0)
                 q3 = tl.load(qbase + (qb * 4 + 3)[None, :], mask=q_mask[:, None], other=0.0)
-                bh = tl.load(bias_ptr + offs_q * stride_wm + h, mask=q_mask, other=0.0).to(tl.float32)
+                bh = tl.load(bias_ptr + offs_q * H + h, mask=q_mask, other=0.0).to(tl.float32)
                 dot = (tl.dot(q0, tl.trans(y0), out_dtype=tl.float32) + tl.dot(q1, tl.trans(y1), out_dtype=tl.float32)
                        + tl.dot(q2, tl.trans(y2), out_dtype=tl.float32) + tl.dot(q3, tl.trans(y3), out_dtype=tl.float32)
                        + bh[:, None])
@@ -348,10 +348,9 @@ if HAVE_TRITON:
         stride_sm,
         stride_im,
         K_BUCKET,
-        kr_ptr, cb_ptr, h_ptr, s_ptr, kw_ptr, km_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
+        kr_ptr, cb_ptr, qt_ptr, bias_ptr,   # packed keys: rms, codebook; queries in that frame + bias
         TOPK: tl.constexpr,
         PHASE: tl.constexpr,
-        INV_SQRT_D: tl.constexpr,
         BITS: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
@@ -417,7 +416,7 @@ if HAVE_TRITON:
                 q1 = tl.load(qbase + qb * 4 + 1).to(tl.float32)
                 q2 = tl.load(qbase + qb * 4 + 2).to(tl.float32)
                 q3 = tl.load(qbase + qb * 4 + 3).to(tl.float32)
-                bh = tl.load(bias_ptr + q_idx * stride_wm + h).to(tl.float32)
+                bh = tl.load(bias_ptr + q_idx * H + h).to(tl.float32)
                 dot = tl.sum(y0 * q0[None, :] + y1 * q1[None, :] + y2 * q2[None, :] + y3 * q3[None, :], axis=1) + bh
             else:
                 qh = tl.load(q_ptr + q_idx * stride_qm + h * stride_qh + offs_d).to(tl.float32)
@@ -840,9 +839,9 @@ def _deterministic_topk_positions(scores: torch.Tensor, k_eff: int) -> tuple[tor
 
 
 def _phase_ptrs(phase):
-    """A phase tuple `(packed, rms, codec)` -> the six tensors a scoring kernel takes for it."""
-    packed, rms, codec = phase
-    return (rms, codec.cb, codec.hadamard, codec.signs, codec.w_k, codec.mu_k)
+    """A phase tuple `(packed, rms, codec)` -> `(rms, codebook)` for the scoring kernels."""
+    _, rms, codec = phase
+    return (rms, codec.cb)
 
 
 def _score_and_topk_stripe(
@@ -871,7 +870,7 @@ def _score_and_topk_stripe(
             q_arg = q_u8.view(torch.float8_e4m3fn)
             q_extra = (q_arg, w_eff)                      # placeholders for the packed frame's query + bias
             k_arg = k_cache[:n_keys].view(torch.float8_e4m3fn)
-            extra = (ks_cache[:n_keys],) * 6
+            extra = (ks_cache[:n_keys], ks_cache[:n_keys])
         else:
             qt, bias = phase_index_queries(q_u8, phase[2])
             q_arg, q_extra = qt, (qt, bias)
@@ -896,7 +895,7 @@ def _score_and_topk_stripe(
             *q_extra,
             IS_CAUSAL=(causal_base is not None),
             PHASE=(phase is not None),
-            INV_SQRT_D=1.0 / (D ** 0.5), BITS=(12 if phase is None else phase[2].bits),
+            BITS=(12 if phase is None else phase[2].bits),
             H=H,
             D=D,
             BLOCK_Q=BLOCK_Q,
@@ -958,7 +957,7 @@ def _score_and_topk_stripe_compact(
         q_arg = q_u8.view(torch.float8_e4m3fn)
         q_extra = (q_arg, w_eff)                      # placeholders for the packed frame's query + bias
         k_arg = k_cache[:n_keys].view(torch.float8_e4m3fn)
-        extra = (ks_cache[:n_keys],) * 6
+        extra = (ks_cache[:n_keys], ks_cache[:n_keys])
     else:
         qt, bias = phase_index_queries(q_u8, phase[2])
         q_arg, q_extra = qt, (qt, bias)
@@ -976,7 +975,7 @@ def _score_and_topk_stripe_compact(
         k_samp = k_arg[::stride_s].contiguous()
         ks_samp = ks_cache[:n_keys:stride_s].contiguous()
         n_samp = int(k_samp.shape[0])
-    samp_extra = (ks_samp,) * 6 if phase is None else _phase_ptrs(phase_samp if phase_samp is not None else phase)
+    samp_extra = (ks_samp, ks_samp) if phase is None else _phase_ptrs(phase_samp if phase_samp is not None else phase)
 
     s_scores = torch.empty((Q, n_samp), dtype=torch.float32, device=dev)
     BLOCK_Q_S, BLOCK_K_S = 64, 64
@@ -984,7 +983,6 @@ def _score_and_topk_stripe_compact(
         q_arg, w_eff, k_samp, ks_samp, s_scores,
         q_arg.stride(0), q_arg.stride(1), w_eff.stride(0), k_samp.stride(0), s_scores.stride(0),
         Q, n_samp, 0, 0, *samp_extra, *q_extra, IS_CAUSAL=False, PHASE=(phase is not None),
-        INV_SQRT_D=1.0 / (D ** 0.5),
         BITS=(12 if phase is None else phase[2].bits),
         H=H, D=D, BLOCK_Q=BLOCK_Q_S, BLOCK_K=BLOCK_K_S,
         num_warps=4, num_stages=2,
@@ -1009,7 +1007,7 @@ def _score_and_topk_stripe_compact(
         cand_sc, cand_id, cand_cnt,
         q_arg.stride(0), q_arg.stride(1), w_eff.stride(0), k_arg.stride(0), cand_sc.stride(0),
         Q, n_keys, q_start, 0 if causal_base is None else int(causal_base), *extra, *q_extra,
-        CAP=cap, IS_CAUSAL=(causal_base is not None), PHASE=(phase is not None), INV_SQRT_D=1.0 / (D ** 0.5),
+        CAP=cap, IS_CAUSAL=(causal_base is not None), PHASE=(phase is not None),
         BITS=(12 if phase is None else phase[2].bits),
         H=H, D=D, BLOCK_Q=BLOCK_Q_C, BLOCK_K=BLOCK_K_C,
         num_warps=4, num_stages=2,
@@ -1037,7 +1035,7 @@ def _score_and_topk_stripe_compact(
             qb_arg, w_bad, k_arg, ks_cache[:n_keys], scores_b,
             qb_arg.stride(0), qb_arg.stride(1), w_bad.stride(0), k_arg.stride(0), scores_b.stride(0),
             nb, n_keys, 0, 0, *extra, *(qb_extra if qb_extra is not None else (qb_arg, w_bad)),
-            IS_CAUSAL=False, PHASE=(phase is not None), INV_SQRT_D=1.0 / (D ** 0.5),
+            IS_CAUSAL=False, PHASE=(phase is not None),
             BITS=(12 if phase is None else phase[2].bits),
             H=H, D=D, BLOCK_Q=64, BLOCK_K=BLOCK_K_C,
             num_warps=4, num_stages=2,
@@ -1144,13 +1142,15 @@ def dsa_select_chunk(
     decoded once into a transient FP8 buffer and the ordinary scorers run on it: decoding inside
     the scorer would repeat the work for every block of queries and cost several times the scan.
     """
-    if phase is not None and HAVE_TRITON and q_u8.is_cuda and int(start) + int(q_u8.shape[0]) > topk:
+    if phase is not None and HAVE_TRITON and q_u8.is_cuda and int(q_u8.shape[0]) > 0 and int(start) + int(q_u8.shape[0]) > topk:
         from tools.k_phase_mqa import phase_decode_rows
 
         packed, rms, codec = phase
         total = int(start) + int(q_u8.shape[0])
         rows = torch.arange(total, device=q_u8.device)
         kd = phase_decode_rows(packed[:total], rms[:total], rows, codec.D, codec)
+        if kd is None:
+            kd = codec.decode_rows("k", packed[:total], rms[:total], rows, torch.bfloat16)
         k_fp8, k_sc = quantize_fp8_ue8m0_rows(kd)
         return _dsa_select_chunk_fp8(q_u8, w_eff, k_fp8, k_sc, start, topk, stripe)
     return _dsa_select_chunk_fp8(q_u8, w_eff, k_cache, ks_cache, start, topk, stripe, phase)
@@ -1213,7 +1213,7 @@ def dsa_select_rows(
             q_arg = q_u8.view(torch.float8_e4m3fn)
             q_extra = (q_arg, w_eff)                      # placeholders for the packed frame's query + bias
             k_arg = k_cache.view(torch.float8_e4m3fn)
-            extra = (ks_cache,) * 6
+            extra = (ks_cache, ks_cache)
         else:
             qt, bias = phase_index_queries(q_u8, phase[2])
             q_arg, q_extra = qt, (qt, bias)
@@ -1241,7 +1241,7 @@ def dsa_select_rows(
             *q_extra,
             TOPK=topk,
             PHASE=(phase is not None),
-            INV_SQRT_D=1.0 / (D ** 0.5), BITS=(12 if phase is None else phase[2].bits),
+            BITS=(12 if phase is None else phase[2].bits),
             H=H,
             D=D,
             BLOCK_K=BLOCK_K,

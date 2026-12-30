@@ -92,7 +92,7 @@ def gaussian_codebook(name: str) -> tuple[torch.Tensor, torch.Tensor]:
     _, block_dim, centroids, _ = PHASE_FORMATS_BY_CODEBOOK[name]
     path = os.path.join(CODEBOOK_DIR, f"{name}.npy")
     if os.path.exists(path):
-        cb = torch.from_numpy(np.load(path).astype(np.float32).copy())
+        cb = torch.from_numpy(np.load(path, allow_pickle=False).astype(np.float32).copy())
         if cb.shape == (centroids, block_dim):
             return cb, cb.pow(2).sum(-1)
     gen = torch.Generator().manual_seed(45 + int(math.log2(centroids)) - 8)
@@ -124,17 +124,19 @@ PHASE_FORMATS_BY_CODEBOOK = {v[0]: (k, v[1], v[2], v[3]) for k, v in PHASE_FORMA
 
 def pack6(idx: torch.Tensor) -> torch.Tensor:
     """Pack 6-bit codes [..., N] (N % 4 == 0) into [..., N * 3 // 4] uint8."""
-    x = idx.to(torch.int32).reshape(*idx.shape[:-1], -1, 4)
+    n_groups = idx.shape[-1] // 4
+    x = idx.to(torch.int32).reshape(*idx.shape[:-1], n_groups, 4)
     a, b, c, d = x[..., 0], x[..., 1], x[..., 2], x[..., 3]
     b0 = (a | ((b & 0x03) << 6)) & 0xFF
     b1 = ((b >> 2) | ((c & 0x0F) << 4)) & 0xFF
     b2 = ((c >> 4) | (d << 2)) & 0xFF
-    return torch.stack([b0, b1, b2], dim=-1).reshape(*idx.shape[:-1], -1).to(torch.uint8).contiguous()
+    return torch.stack([b0, b1, b2], dim=-1).reshape(*idx.shape[:-1], n_groups * 3).to(torch.uint8).contiguous()
 
 
 def unpack6(packed: torch.Tensor, count: int) -> torch.Tensor:
     """Unpack [..., count * 3 // 4] uint8 back to [..., count] int64 codes."""
-    p = packed.to(torch.int32).reshape(*packed.shape[:-1], -1, 3)
+    n_groups = packed.shape[-1] // 3
+    p = packed.to(torch.int32).reshape(*packed.shape[:-1], n_groups, 3)
     b0, b1, b2 = p[..., 0], p[..., 1], p[..., 2]
     a = b0 & 0x3F
     b = ((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2)
@@ -145,17 +147,19 @@ def unpack6(packed: torch.Tensor, count: int) -> torch.Tensor:
 
 def pack12(idx: torch.Tensor) -> torch.Tensor:
     """Pack 12-bit codes [..., N] (N % 2 == 0) into [..., N * 3 // 2] uint8, two codes per 3 bytes."""
-    x = idx.to(torch.int32).reshape(*idx.shape[:-1], -1, 2)
+    n_groups = idx.shape[-1] // 2
+    x = idx.to(torch.int32).reshape(*idx.shape[:-1], n_groups, 2)
     c0, c1 = x[..., 0], x[..., 1]
     b0 = c0 & 0xFF
     b1 = ((c0 >> 8) | ((c1 & 0x0F) << 4)) & 0xFF
     b2 = (c1 >> 4) & 0xFF
-    return torch.stack([b0, b1, b2], dim=-1).reshape(*idx.shape[:-1], -1).to(torch.uint8).contiguous()
+    return torch.stack([b0, b1, b2], dim=-1).reshape(*idx.shape[:-1], n_groups * 3).to(torch.uint8).contiguous()
 
 
 def unpack12(packed: torch.Tensor, count: int) -> torch.Tensor:
     """Unpack [..., count * 3 // 2] uint8 back to [..., count] int64 codes."""
-    p = packed.to(torch.int32).reshape(*packed.shape[:-1], -1, 3)
+    n_groups = packed.shape[-1] // 3
+    p = packed.to(torch.int32).reshape(*packed.shape[:-1], n_groups, 3)
     b0, b1, b2 = p[..., 0], p[..., 1], p[..., 2]
     c0 = b0 | ((b1 & 0x0F) << 8)
     c1 = (b1 >> 4) | (b2 << 4)
@@ -192,6 +196,11 @@ class PhaseCodec:
             # the fused kernels apply the transform as y @ H with RH = diag(signs) H / sqrt(D)
             self.hadamard = sylvester(self.D).to(device)
             self.signs = randomized_hadamard_signs(self.D).to(device)
+        dev = self.rh.device
+        self._g_mu_k = torch.empty(self.D, dtype=torch.float32, device=dev)
+        self._g_w_k = torch.empty(self.D, dtype=torch.float32, device=dev)
+        self._g_mu_v = torch.empty(self.D, dtype=torch.float32, device=dev)
+        self._g_wo_w = torch.empty(self.D, dtype=torch.float32, device=dev)
         self.mu_k: torch.Tensor | None = None
         self.w_k: torch.Tensor | None = None
         self.mu_v: torch.Tensor | None = None
@@ -207,12 +216,20 @@ class PhaseCodec:
 
     def load_gauge(self, g: torch.Tensor) -> None:
         """Take the gauge from a state's gauge buffer ([4, D]: mu_k, w_k, mu_v, wo_w; a keys-only
-        buffer [2, D] serves a consumer that packs keys alone, such as the sparse indexer)."""
-        self.mu_k = g[0].detach().float().to(self.device).clone()
-        self.w_k = g[1].detach().float().to(self.device).clone()
+        buffer [2, D] serves a consumer that packs keys alone, such as the sparse indexer).
+        Copies into pre-allocated buffers so CUDA graph capture retains no graph-pool tensors,
+        and zero weights in an unfitted buffer fall back to unit scale without a host sync."""
+        self._g_mu_k.copy_(g[0])
+        self._g_w_k.copy_(g[1])
+        self._g_w_k.masked_fill_(self._g_w_k <= 0.0, 1.0)
+        self.mu_k = self._g_mu_k
+        self.w_k = self._g_w_k
         if g.shape[0] >= 4:
-            self.mu_v = g[2].detach().float().to(self.device).clone()
-            self.wo_w = g[3].detach().float().to(self.device).clone()
+            self._g_mu_v.copy_(g[2])
+            self._g_wo_w.copy_(g[3])
+            self._g_wo_w.masked_fill_(self._g_wo_w <= 0.0, 1.0)
+            self.mu_v = self._g_mu_v
+            self.wo_w = self._g_wo_w
         else:
             self.mu_v = self.wo_w = None
 
@@ -226,16 +243,35 @@ class PhaseCodec:
 
     @torch.no_grad()
     def fit(self, k: torch.Tensor, v: torch.Tensor | None = None, wo_w: torch.Tensor | None = None) -> None:
-        """Fit the gauge on the first block of tokens: [T, D] keys and values (values optional)."""
+        """Fit the gauge on the first block of tokens: [T, D] keys and values (values optional).
+        Single-token blocks stay neutral to avoid zero-variance collapse; short blocks (<64)
+        shrink smoothly toward the neutral gauge."""
         k = k.float()
-        self.mu_k = k.mean(dim=0)
-        sig = (k - self.mu_k).pow(2).mean(dim=0).sqrt().clamp_min(1e-4)
-        self.w_k = sig.pow(-0.25)
+        n = int(k.shape[0])
+        if n < 2:
+            self.mu_k = torch.zeros(self.D, dtype=torch.float32, device=k.device)
+            self.w_k = torch.ones(self.D, dtype=torch.float32, device=k.device)
+        elif n < 64:
+            alpha = n / (n + 8.0)
+            mu = k.mean(dim=0)
+            self.mu_k = alpha * mu
+            sig = ((k - mu).pow(2).sum(dim=0) / (n - 1)).sqrt().clamp_min(1e-3)
+            sig_s = alpha * sig + (1.0 - alpha) * sig.mean().clamp_min(1e-3)
+            self.w_k = sig_s.pow(-0.25).clamp(0.25, 4.0)
+        else:
+            self.mu_k = k.mean(dim=0)
+            sig = (k - self.mu_k).pow(2).mean(dim=0).sqrt().clamp_min(1e-4)
+            self.w_k = sig.pow(-0.25)
         if v is None:
             self.mu_v = self.wo_w = None
             return
         v = v.float()
-        self.mu_v = v.mean(dim=0)
+        if n < 2:
+            self.mu_v = torch.zeros(self.D, dtype=torch.float32, device=k.device)
+        elif n < 64:
+            self.mu_v = (n / (n + 8.0)) * v.mean(dim=0)
+        else:
+            self.mu_v = v.mean(dim=0)
         self.wo_w = (torch.ones(self.D, device=k.device) if wo_w is None else wo_w.float().to(k.device)).clamp_min(1e-4)
 
     @torch.no_grad()
@@ -275,10 +311,24 @@ class PhaseCodec:
 
     @torch.no_grad()
     def encode_k(self, k: torch.Tensor, check: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mu_k is None or self.w_k is None:
+            raise TypeError("PhaseCodec gauge is not fitted")
+        if k.is_cuda:
+            from tools.k_phase_mqa import phase_encode_rows
+            got = phase_encode_rows(k, self, which="k", check=check)
+            if got is not None:
+                return got
         return self._quantize(((k.float() - self.mu_k) * self.w_k) @ self.rh, check)
 
     @torch.no_grad()
     def encode_v(self, v: torch.Tensor, check: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mu_v is None or self.wo_w is None:
+            raise TypeError("PhaseCodec value gauge is not fitted")
+        if v.is_cuda:
+            from tools.k_phase_mqa import phase_encode_rows
+            got = phase_encode_rows(v, self, which="v", check=check)
+            if got is not None:
+                return got
         return self._quantize(((v.float() - self.mu_v) * self.wo_w) @ self.rh, check)
 
     @torch.no_grad()

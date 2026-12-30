@@ -354,7 +354,7 @@ def test_dsa_and_sparse_mqa_parity_and_tree_isolation(device=None):
     assert torch.allclose(got_bf16.cpu().float(), ref_bf16.float(), atol=2e-2, rtol=2e-2)
 
 
-def _build_tiny_hybrid_model(device: str) -> Model:
+def _build_tiny_hybrid_model(device: str, smqa_kv: str | None = None, dsa_kv: str | None = None) -> Model:
     """Tiny declarative model exercising ResidualWide + MixGDP + DenseMLP + AttnSparseMQA(IndexDSA) + ShortcutMoE."""
     _seed(42)
     dev = torch.device(device)
@@ -416,6 +416,7 @@ def _build_tiny_hybrid_model(device: str) -> Model:
         n_heads=idx_h,
         head_dim=idx_d,
         topk=topk,
+        kv_format=dsa_kv,
     )
     smqa1 = AttnSparseMQA(
         layer=1,
@@ -426,6 +427,7 @@ def _build_tiny_hybrid_model(device: str) -> Model:
         head_dim=smqa_d,
         fp8_kv_cache=True,
         dtype=dt,
+        kv_format=smqa_kv,
     )
 
     E, L_dim, I_exp = 6, 64, 64

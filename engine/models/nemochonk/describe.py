@@ -71,6 +71,18 @@ def _prefill_window(grid: int) -> int:
     return max(_DEFAULT_PREFILL_WINDOW, (_DEFAULT_PREFILL_WINDOW * CHUNK_ROWS) // int(grid))
 
 
+def _smqa_kv_format() -> str | None:
+    """Optional packed KV format for NemoChonk sparse MQA layers (empty = default fp8)."""
+    raw = (_S.get("NEMOCHONK_SMQA_KV") or "").strip().lower()
+    return raw or None
+
+
+def _dsa_kv_format() -> str | None:
+    """Optional packed KV format for NemoChonk DSA indexer keys (empty = default fp8)."""
+    raw = (_S.get("NEMOCHONK_DSA_KV") or "").strip().lower()
+    return raw or None
+
+
 def _window_min_chunk() -> int:
     """Minimum chunk size eligible for multi-chunk layer-major grouping in `prefill_window` (SPD-381).
 
@@ -173,6 +185,8 @@ def describe(
     dev = torch.device(device)
     dt = loaded.embed.dtype
     exact_chunk = _S.get("NEMOCHONK_EXACT_CHUNK") == "1"
+    smqa_kv_format = _smqa_kv_format()
+    dsa_kv_format = _dsa_kv_format()
 
     # Strict format precedence: Exl3, MXFP4, MXFP8, row-invariant BF16 (never permissive Nvfp4 first)
     fmts = (
@@ -220,6 +234,7 @@ def describe(
                 head_dim=cfg.dsa_head_dim,
                 topk=cfg.dsa_topk,
                 eps=cfg.dsa_norm_eps,
+                kv_format=dsa_kv_format,
             )
             mixer = AttnSparseMQA(
                 layer=bi,
@@ -230,6 +245,7 @@ def describe(
                 head_dim=cfg.head_dim,
                 fp8_kv_cache=cfg.dsa_fp8_kv_cache,
                 dtype=dt,
+                kv_format=smqa_kv_format,
             )
 
         mixer_open = {"read_logit": blk["attn_read_logit"], "norm": blk["attn_norm"]}
@@ -558,5 +574,10 @@ def serve(a, ctx) -> dict:
     has_exl3 = bool((_S.get("NEMOCHONK_EXL3") or "").strip())
     has_exp = bool((_S.get("NEMOCHONK_EXL3_EXPERTS") or "").strip())
     wi["format"] = "exl3" if (has_exl3 and has_exp) else ("exl3+mxfp4" if has_exl3 else "mxfp4+mxfp8")
+    smqa_kv = _smqa_kv_format()
+    dsa_kv = _dsa_kv_format()
+    if smqa_kv or dsa_kv:
+        base_kv = smqa_kv or wi.get("kv_cache", "fp8_group128_528b")
+        wi["kv_cache"] = f"{base_kv}+dsa_{dsa_kv}" if dsa_kv else base_kv
     out["serving"]["weights_info"] = wi
     return out

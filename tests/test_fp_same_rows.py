@@ -416,11 +416,14 @@ def test_eng411_no_model_adopts_a_0_15_0_file():
     out = [_adopts_none(n, REGISTRY[n].manifest_of(), [FP4_0150[n]]) for n in sorted(FP4_0150)]
     return "; ".join(out)
 
-def test_fixed_mtp_and_dsa_keep_prior_nemochonk_rows():
+def test_nemochonk_packed_kv_adds_phase_modules_to_manifest():
     from engine.models import REGISTRY
     manifest = REGISTRY["nemochonk"].manifest_of()
-    previous = "8cc41a2f8e81d19ab07df2449e1d02b6c150d80e7a64e859feb12b5d47999188"
-    assert previous in _variants(manifest)
+    rels = {os.path.relpath(p, ROOT) for p in mf.files(ROOT, manifest)}
+    assert {"tools/phase_kv.py", "tools/k_phase_mqa.py"} <= rels
+    prior_without_phase = "8cc41a2f8e81d19ab07df2449e1d02b6c150d80e7a64e859feb12b5d47999188"
+    assert prior_without_phase not in _variants(manifest)
+    return "nemochonk manifest tracks phase_kv and k_phase_mqa" 
 
 
 if __name__ == "__main__":

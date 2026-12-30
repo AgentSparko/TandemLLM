@@ -14,7 +14,6 @@ Declares per-layer position-indexed views:
 
 from __future__ import annotations
 
-import os
 import weakref
 from collections import OrderedDict
 
@@ -60,9 +59,7 @@ class AttnSparseMQA(Op):
         self.H = int(heads)
         self.D = int(head_dim)
         self.scaling = self.D**-0.5
-        fmt = kv_format if kv_format is not None else (
-            os.environ.get("TANDEM_ENGINE_NEMOCHONK_SMQA_KV") or os.environ.get("NEMOCHONK_SMQA_KV", ""))
-        fmt = (fmt or "").strip().lower() or ("fp8" if fp8_kv_cache else "bf16")
+        fmt = (kv_format or "").strip().lower() or ("fp8" if fp8_kv_cache else "bf16")
         if fmt not in ("fp8", "bf16") and fmt not in PHASE_FORMATS:
             raise ValueError(f"kv_format must be fp8, bf16 or one of {sorted(PHASE_FORMATS)}, got {fmt!r}")
         self.kv_format = fmt
@@ -73,6 +70,8 @@ class AttnSparseMQA(Op):
                 raise ValueError(f"a phase KV format needs a power-of-two head_dim, got {self.D}")
             if PHASE_FORMATS[fmt][3] == 6 and self.D % 16:
                 raise ValueError("phase15 packs 6-bit codes four at a time: head_dim must be a multiple of 16")
+            if PHASE_FORMATS[fmt][3] == 12 and self.D % 8:
+                raise ValueError("phase3 packs 12-bit codes two at a time: head_dim must be a multiple of 8")
             print(f"[smqa] layer {self.layer}: packed KV format {fmt} "
                   f"({row_bytes(fmt, self.D)} B/token/tensor)", flush=True)
         self.dtype = dtype
@@ -282,6 +281,9 @@ class AttnSparseMQA(Op):
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)
+        if self.phase and device is not None and self._shared is None:
+            proto = PhaseCodec(self.kv_format, self.D, device=device)
+            self._shared = (proto.rh, proto.cb, proto.cb_n2, proto.hadamard, proto.signs)
         qkv_s = self.qkv.bind(regime, device, rows)[0]
         idx_s = self.indexer.bind(regime, device, rows)[0] if self.indexer is not None else None
         out_s = self.out.bind(regime, device, rows)[0]
