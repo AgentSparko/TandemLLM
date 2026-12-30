@@ -28,6 +28,7 @@ keep their K/V rows; `NEMOCHONK_DSA_KV` picks how the DSA indexer keeps its own 
 | | `bf16` | 8,448 | exact; the draft head's format |
 | | `phase2` | 1,056 | PhaseAttn-style: carrier subtraction, water-filling weights, randomized Hadamard, 2-bit 4-D Gaussian codebook, one fp16 scale a row |
 | | `phase15` | 800 | the same with a 1.5-bit codebook |
+| `NEMOCHONK_SMQA_KV_GAIN` | unset (default) | 0 | multiplies the logits on packed rows by 1 / the codebook's shrinkage (1.1099 for `phase2`, 1.2291 for `phase15`); unset means `auto` for `phase2` and `phase15` and off for the others; `auto`, `off` or a number |
 | `NEMOCHONK_DSA_KV` | `fp8` (default) | 1,056 | the indexer's 128-wide keys in FP8 |
 | | `phase3` | 400 | the same codec at 3 bits, the paper's threshold for the indexer |
 
@@ -36,6 +37,11 @@ NOTICE). The gauge (per-channel means and weights) is fitted on the first block 
 sequence and kept in a section of the state, so it travels with the rows through the prefix cache;
 a prefill chunk reads its own rows exactly. The RoPE-unwinding step of the reference has no
 counterpart here: these layers are NoPE.
+
+The codebook shrinks the deviation from the gauge's mean, so the logits computed on packed rows come
+out too small by 1 − NMSE of the codebook. `NEMOCHONK_SMQA_KV_GAIN` puts that scale back on the
+packed rows only: a prefill chunk's own exact rows keep theirs, and the mean, which the decoder
+adds back unscaled, is not scaled either.
 
 Three Triton kernels serve the packed rows (`tools/k_phase_mqa.py`, `tools/k_dsa.py`):
 

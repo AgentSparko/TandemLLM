@@ -83,6 +83,19 @@ def _dsa_kv_format() -> str | None:
     return raw or None
 
 
+def _smqa_kv_gain() -> str | None:
+    """Key gain for the packed KV formats. The packed keys are shorter than the keys they stand for,
+    so the logits on them come out too small by 1 - NMSE of the codebook; the gain puts the scale
+    back. Unset (the default) means `auto` for the 2-bit and 1.5-bit formats and off for the others:
+    at 1.5 bits the gain turns a wrong single-key answer into a right one, at 2 bits it brings the
+    right key's log-probability closer to FP8's and keeps a per-layer mix robust. `auto` = 1 / the
+    codebook's shrinkage, `off` = the logits as they come, or a number."""
+    raw = (_S.get("NEMOCHONK_SMQA_KV_GAIN") or "").strip().lower()
+    if raw:
+        return raw
+    return "auto" if _smqa_kv_format() in ("phase2", "phase15") else None
+
+
 def _window_min_chunk() -> int:
     """Minimum chunk size eligible for multi-chunk layer-major grouping in `prefill_window` (SPD-381).
 
@@ -246,6 +259,7 @@ def describe(
                 fp8_kv_cache=cfg.dsa_fp8_kv_cache,
                 dtype=dt,
                 kv_format=smqa_kv_format,
+                kv_gain=_smqa_kv_gain(),
             )
 
         mixer_open = {"read_logit": blk["attn_read_logit"], "norm": blk["attn_norm"]}

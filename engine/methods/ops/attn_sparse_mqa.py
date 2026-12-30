@@ -30,7 +30,7 @@ from tools.k_sparse_mqa import (
     write_kv_fp8_group128_multi,
 )
 from tools.k_phase_mqa import phase_decode_rows, phase_mqa_fwd
-from tools.phase_kv import PHASE_FORMATS, PhaseCodec, row_bytes
+from tools.phase_kv import KEY_SHRINKAGE, PHASE_FORMATS, PhaseCodec, row_bytes
 
 
 @register
@@ -51,6 +51,7 @@ class AttnSparseMQA(Op):
         dtype=torch.bfloat16,
         slot_col: str = "slot",
         kv_format: str | None = None,
+        kv_gain: str | None = None,
     ):
         self.layer = int(layer)
         self.qkv = qkv
@@ -65,6 +66,7 @@ class AttnSparseMQA(Op):
         self.kv_format = fmt
         self.fp8 = fmt == "fp8"
         self.phase = fmt in PHASE_FORMATS
+        self.kv_gain: str | float | None = None
         if self.phase:
             if self.D <= 0 or (self.D & (self.D - 1)) != 0:
                 raise ValueError(f"a phase KV format needs a power-of-two head_dim, got {self.D}")
@@ -72,8 +74,24 @@ class AttnSparseMQA(Op):
                 raise ValueError("phase15 packs 6-bit codes four at a time: head_dim must be a multiple of 16")
             if PHASE_FORMATS[fmt][3] == 12 and self.D % 8:
                 raise ValueError("phase3 packs 12-bit codes two at a time: head_dim must be a multiple of 8")
+            # the key gain: off (the logits as they come), "auto" (1 / the codebook's shrinkage) or a number
+            gain = (kv_gain or "").strip().lower()
+            if gain in ("", "1", "off"):
+                self.kv_gain = None
+            elif gain == "auto":
+                self.kv_gain = "auto"
+            else:
+                try:
+                    self.kv_gain = float(gain)
+                except ValueError:
+                    raise ValueError(f"NEMOCHONK_SMQA_KV_GAIN must be auto, off or a number, got {gain!r}") from None
+                if not 0.0 < self.kv_gain < 16.0:                    # nan, inf, zero, negatives, absurd values
+                    raise ValueError(f"NEMOCHONK_SMQA_KV_GAIN must be a finite positive number below 16, "
+                                     f"got {gain!r}")
+            shown = (f"auto x{1.0 / KEY_SHRINKAGE[PHASE_FORMATS[fmt][0]]:.4f}" if self.kv_gain == "auto"
+                     else "off" if self.kv_gain is None else f"x{self.kv_gain:.4f}")
             print(f"[smqa] layer {self.layer}: packed KV format {fmt} "
-                  f"({row_bytes(fmt, self.D)} B/token/tensor)", flush=True)
+                  f"({row_bytes(fmt, self.D)} B/token/tensor), key gain {shown}", flush=True)
         self.dtype = dtype
         self.slot_col = slot_col
         self.q_size = self.H * self.D
@@ -231,12 +249,20 @@ class AttnSparseMQA(Op):
                           f"[*, {self.H * self.D}]; the value equalization is skipped", flush=True)
         return self._wo.to(device)
 
+    def _key_gain(self, codec: PhaseCodec) -> float:
+        """The factor the key side of the logits is multiplied by (1.0 when the knob is off)."""
+        if self.kv_gain is None:
+            return 1.0
+        return codec.key_gain if self.kv_gain == "auto" else float(self.kv_gain)
+
     def _phase_attend_rows(self, codec: PhaseCodec, q, st, idx, scaling: float):
         """Decode/verify: every query reads its own top-k rows (fixed shapes, no unique). The rows
         are decoded inside the attention by the split-row kernel when it serves this geometry (its
         result is bit-identical for a row at any batch size, which the self-check requires);
         otherwise they are unpacked (fused Triton kernel, else PyTorch) and the ordinary kernel
         attends over the unpacked rows."""
+        # every row a decode step reads is a packed row, so the gain applies to all of them
+        scaling = scaling * self._key_gain(codec)
         fused = phase_mqa_fwd(q, st[self.k_name], st[self.kr_name], st[self.v_name], st[self.vr_name],
                               idx, codec, scaling)
         if fused is not None:
@@ -267,6 +293,14 @@ class AttnSparseMQA(Op):
             vd = phase_decode_rows(st[self.v_name], st[self.vr_name], sel, self.D, codec, which="v")
             if vd is None:
                 vd = codec.decode_rows("v", st[self.v_name], st[self.vr_name], sel)
+            # The gain belongs to the packed rows only, and to what the codebook shrank: the
+            # deviation from the gauge's mean. The decoder adds the mean back unscaled, so scaling
+            # the whole row would lift every packed row by (g - 1) q.mu over the chunk's own exact
+            # rows. (A decode step reads packed rows only; there that offset is one constant per
+            # query and the softmax does not see it.)
+            g = self._key_gain(codec)
+            if g != 1.0:
+                kd = (kd + (g - 1.0) * (kd - codec.mu_k)).to(kd.dtype)
             kd = torch.cat([kd, k_cur.to(kd.dtype)], dim=0)
             vd = torch.cat([vd, v_cur.to(vd.dtype)], dim=0)
         else:
