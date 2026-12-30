@@ -181,6 +181,12 @@ def check(m: dict, body) -> dict:
             if why:
                 raise SelectionError(422, "invalid_value", f"{group}.{fid}: {why}",
                                      [{"field": f"{group}.{fid}", "reason": why}])
+            # a KV-format field: the option has to work with the weight profile that is selected
+            if any("kv_bytes_per_token" in o for o in f.get("options") or []):
+                o = next((x for x in f["options"] if x["value"] == v), None)
+                if o is not None and o.get("profiles") and pid not in o["profiles"]:
+                    raise SelectionError(422, "invalid_value", f"{group}.{fid}: {v!r} is not available with {pid}",
+                                         [{"field": f"{group}.{fid}", "reason": f"not available with {pid}"}])
             vals[fid] = v
         out[group] = vals
     dev = body.get("device", m["devices"][0]["id"])
@@ -205,10 +211,14 @@ def _r(x: float) -> float:
 
 def kv_bytes(m: dict, sel: dict) -> int:
     """The KV bytes a token: a component that is on and keeps the cache in fewer bytes says how many
-    (Flint's e4m3 cache), else the model's."""
+    (Flint's e4m3 cache), else the KV format the selection chose (a field whose options carry
+    `kv_bytes_per_token`), else the model's."""
     for c in m["components"]:
         if c.get("kv_bytes_per_token") and sel["components"].get(c["id"]):
             return int(c["kv_bytes_per_token"])
+    opt = registry.kv_format_option(m, sel)
+    if opt is not None:
+        return int(opt["kv_bytes_per_token"])
     return int(m["parallelism"]["kv_bytes_per_token"])
 
 
