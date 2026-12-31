@@ -100,9 +100,10 @@ def test_the_hy4_flash_card_reads_images_with_the_tower_loaded():
         c = model_card.card(_facts(pack=pack))
         assert c["model"] == "hy4-flash" and c["capabilities"]["vision"] is True, c
         assert model_card.card(_facts(pack=pack, vision=False))["capabilities"]["vision"] is False
-    c41 = model_card.card(_facts(pack="hy41-3.56"))
-    assert c41["model"] == "hy4.1-flash" and c41["label"] == "Hy4.1-flash" and c41["capabilities"]["vision"] is True, c41
-    assert model_card.card(_facts(pack="hy41-3.56", vision=False))["capabilities"]["vision"] is False
+    for pack in ("hy41-3.56", "hy41-3.65", "hy41-4.18"):
+        c41 = model_card.card(_facts(pack=pack))
+        assert c41["model"] == "hy4.1-flash" and c41["label"] == "Hy4.1-flash" and c41["capabilities"]["vision"] is True, c41
+        assert model_card.card(_facts(pack=pack, vision=False))["capabilities"]["vision"] is False
     return "Hy4-flash and Hy4.1-flash packs: vision with the tower, false without"
 
 

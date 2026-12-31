@@ -225,9 +225,11 @@ Hy4.1-flash, Tencent's ~220B-total / ~11B-active multimodal MoE (42 latent-atten
 
 ![Hy4.1-flash in TandemEngine v0.26.0 and TandemApp v0.21.0](docs/media/release-v0.26.0-hero.png)
 
-| profile | Hugging Face pack | disk / GPU weights | held-out assistant PPL (code / think / prose) | decode B=1 code / B=4 / B=8 (tok/s) | prefill 16k / 66k / 127k (tok/s) |
+| profile | Hugging Face pack | disk / GPU weights | BF16 fidelity (5-domain assistant KL / top-1) | decode B=1 code / B=4 / B=8 (tok/s) | prefill 16k / 66k / 127k (tok/s) |
 |-|-|-|-|-|-|
-| `hy41-3.56` (recommended, 3.56 bpw standalone) | [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5) | 112.40 GB / 68.4 GiB | `1.681` / `1.670` / `3.377` (`8.249` full `chat2048`) | `51.5` (`24.8` plain) / `65.0` / `93.7` E2E (`102.3` steady) | `1,342` / `1,330` / `1,307` (`100 %` NIAH) |
+| `hy41-3.65` (recommended, 3.65 bpw H8) | [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.65`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.65) | 114.67 GB / ~70.5 GiB | KL `0.0163`, Top-1 `96.40 %` (`98.62 %` peaked) | pending DGX Spark bench | pending DGX Spark bench |
+| `hy41-4.18` (closest to BF16, 4.18 bpw H8) | [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-4.18`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-4.18) | 124.78 GB / ~79.9 GiB | KL `0.0097`, Top-1 `97.17 %` (`98.86 %` peaked) | pending DGX Spark bench | pending DGX Spark bench |
+| `hy41-3.56` (3.56 bpw standalone) | [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5) | 112.40 GB / 68.4 GiB | KL `0.0223`, Top-1 `95.68 %` (`98.23 %` peaked) | `51.5` (`24.8` plain) / `65.0` / `93.7` E2E (`102.3` steady) | `1,342` / `1,330` / `1,307` (`100 %` NIAH) |
 
 ![Hy4.1-flash served decode and DFly2.1 scaling on DGX Spark GB10](docs/media/hy41-v0260-speed-benchmarks.png)
 
