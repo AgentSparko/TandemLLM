@@ -16,5 +16,6 @@ KNOBS: dict[str, tuple] = {
     "NEMOCHONK_ANCHOR_GRID": ("4096", "engine/models/nemochonk/describe.py"),
     "NEMOCHONK_OFF_THINK_PAIR": ("1", "engine/models/nemochonk/tokenizer.py"),
     "NEMOCHONK_SMQA_KV": ("", "engine/models/nemochonk/describe.py"),
+    "NEMOCHONK_SMQA_KV_GAIN": ("", "engine/models/nemochonk/describe.py"),
     "NEMOCHONK_DSA_KV": ("", "engine/models/nemochonk/describe.py"),
 }

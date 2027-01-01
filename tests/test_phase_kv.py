@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from engine.methods.ops.attn_sparse_mqa import AttnSparseMQA  # noqa: E402
 from tools.phase_kv import (  # noqa: E402
+    KEY_SHRINKAGE,
     PHASE_FORMATS,
     PhaseCodec,
     gaussian_codebook,
@@ -597,6 +598,121 @@ def test_cuda_cold_warmups0_graph_capture_and_inplace_gauge_restore_and_strided_
     r1 = dsa_select_rows(q_u8, w_contig, pk, pr, ctl, anc, topk, k_bucket=n, phase=(pk, pr, codec))
     r2 = dsa_select_rows(q_u8, w_strided, pk, pr, ctl, anc, topk, k_bucket=n, phase=(pk, pr, codec))
     assert torch.equal(r1, r2), "non-contiguous w_eff must not corrupt bias indexing"
+
+def test_key_gain_undoes_the_codebook_shrinkage():
+    """A format's key gain is 1 / (1 - NMSE) of its 4-D codebook: the factor by which the logits on
+    packed keys come out too small (Monte Carlo on a unit Gaussian, a fresh sample)."""
+    torch.manual_seed(1)
+    for fmt in FORMATS:
+        codec = PhaseCodec(fmt, 256)
+        x = torch.randn(20000, codec.block_dim)
+        xh = codec.cb[torch.cdist(x, codec.cb).argmin(1)]
+        shrink = float((xh * x).sum(1).mean() / (x * x).sum(1).mean())
+        assert abs(codec.key_gain * shrink - 1.0) < 0.01, fmt
+        assert codec.key_gain > 1.0
+
+
+def test_the_key_gain_knob_parses_and_refuses_garbage():
+    codec = PhaseCodec("phase2", 256)
+    off = AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, kv_format="phase2")
+    assert off._key_gain(codec) == 1.0
+    auto = AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, kv_format="phase2", kv_gain="auto")
+    assert auto._key_gain(codec) == pytest.approx(1.1099, abs=1e-4)
+    fixed = AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, kv_format="phase2", kv_gain="1.25")
+    assert fixed._key_gain(codec) == 1.25
+    for bad in ("fast", "nan", "inf", "-inf", "0", "-1", "1e300"):
+        with pytest.raises(ValueError, match="NEMOCHONK_SMQA_KV_GAIN"):
+            AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, kv_format="phase2", kv_gain=bad)
+    plain = AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, kv_format="fp8", kv_gain="auto")
+    assert plain.kv_gain is None                    # nothing to correct without a packed format
+
+
+def test_nemochonk_kv_gain_settings_wiring(monkeypatch):
+    """NEMOCHONK_SMQA_KV_GAIN resolves through engine/settings.py in describe.py; unset it follows
+    the format (auto for 2 bits and 1.5 bits, off for the others)."""
+    from engine.models.nemochonk import describe as D
+    for var in ("TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN", "QWEN38_NEMOCHONK_SMQA_KV_GAIN",
+                "TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "QWEN38_NEMOCHONK_SMQA_KV"):
+        monkeypatch.delenv(var, raising=False)
+    assert D._smqa_kv_gain() is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2")
+    assert D._smqa_kv_gain() == "auto"
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15")
+    assert D._smqa_kv_gain() == "auto"
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase3")
+    assert D._smqa_kv_gain() is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2")
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN", " OFF ")
+    assert D._smqa_kv_gain() == "off"
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN", "auto")
+    assert D._smqa_kv_gain() == "auto"
+
+
+def test_the_gain_scales_the_packed_deviation_and_not_the_chunks_own():
+    """A prefill chunk reads earlier rows from the packed cache and its own rows exactly. The
+    codebook shrinks the deviation from the gauge's mean and the decoder adds the mean back
+    unscaled, so only the packed rows' deviation may be gained; scaling a whole packed row would
+    lift it by (g - 1) q.mu over the chunk's own exact rows. A decode step reads packed rows only,
+    where that offset is one constant per query."""
+    torch.manual_seed(5)
+    rows, d, h, m, topk = 64, 256, 16, 5, 8
+    kc = torch.randn(rows, d)
+    vc = torch.randn(rows, d)
+    q = torch.randn(m, h, d)
+    idx = torch.full((m, topk), -1, dtype=torch.int32)
+    for i in range(m):
+        idx[i, :6] = torch.randint(0, rows, (6,), dtype=torch.int32)
+    op = AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, heads=h, head_dim=d,
+                       kv_format="phase2", kv_gain="auto")
+    g = 1.0 / KEY_SHRINKAGE["vq4d_256"]
+
+    class Exact:
+        key_gain = g
+        mu_k = torch.randn(d) * 3.0
+
+        def decode_rows(self, which, packed, rms, sel, out_dtype=torch.bfloat16, chunk=32768):
+            return (kc if which == "k" else vc).index_select(0, sel).to(out_dtype)
+
+    st = {op.k_name: kc, op.kr_name: None, op.v_name: vc, op.vr_name: None}
+    from tools.k_sparse_mqa import sparse_mqa_reference
+    want_rows = sparse_mqa_reference(q, (kc * g).to(torch.bfloat16), vc.to(torch.bfloat16), idx,
+                                     scaling=op.scaling, fp8=False)
+    got_rows = op._phase_attend_rows(Exact(), q, st, idx, op.scaling)
+    assert torch.allclose(got_rows.float(), want_rows.float(), atol=2e-2, rtol=2e-2)
+    mu = Exact.mu_k
+    k_mixed = torch.cat([mu + (kc[:-m] - mu) * g, kc[-m:]]).to(torch.bfloat16)
+    want_chunk = sparse_mqa_reference(q, k_mixed, vc.to(torch.bfloat16), idx, scaling=op.scaling, fp8=False)
+    got_chunk = op._phase_attend_chunk(Exact(), q, st, idx, kc[-m:], vc[-m:], rows - m, op.scaling)
+    assert torch.allclose(got_chunk.float(), want_chunk.float(), atol=2e-2, rtol=2e-2)
+    whole = sparse_mqa_reference(q, torch.cat([kc[:-m] * g, kc[-m:]]).to(torch.bfloat16),
+                                 vc.to(torch.bfloat16), idx, scaling=op.scaling, fp8=False)
+    assert not torch.allclose(got_chunk.float(), whole.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA and Triton")
+def test_the_fused_decode_path_agrees_with_the_fallback_under_the_gain(monkeypatch):
+    """With a gain the split-row decode-inside-attention kernel and the decode-then-attend path
+    answer the same."""
+    import engine.methods.ops.attn_sparse_mqa as M
+    torch.manual_seed(11)
+    dev = torch.device("cuda")
+    d, rows, h, topk = 256, 2000, 16, 64
+    codec = PhaseCodec("phase2", d, device=dev)
+    k = torch.randn(rows, d, device=dev) * 0.4 + 1.0
+    v = torch.randn(rows, d, device=dev) * 0.4
+    codec.fit(k, v)
+    pk, pr = codec.encode_k(k)
+    pv, vr = codec.encode_v(v)
+    q = (torch.randn(8, h, d, device=dev) * 0.5).to(torch.bfloat16)
+    idx = torch.randint(0, rows, (8, topk), device=dev, dtype=torch.int32)
+    op = AttnSparseMQA(layer=0, qkv=None, out=None, indexer=None, heads=h, head_dim=d,
+                       kv_format="phase2", kv_gain="auto")
+    st = {op.k_name: pk, op.kr_name: pr, op.v_name: pv, op.vr_name: vr}
+    fused = op._phase_attend_rows(codec, q, st, idx, op.scaling)
+    monkeypatch.setattr(M, "phase_mqa_fwd", lambda *a, **k: None)
+    fallback = op._phase_attend_rows(codec, q, st, idx, op.scaling)
+    assert torch.allclose(fused.float(), fallback.float(), atol=2e-2, rtol=2e-2)
+
 
 if __name__ == "__main__":
     from scriptmode import run_pytest

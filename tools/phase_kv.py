@@ -37,6 +37,12 @@ PHASE_FORMATS = {
 #: where the fitted Gaussian codebooks are cached on disk (plain float32 arrays, no pickle)
 CODEBOOK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "phase_codebooks")
 
+#: how much a packed row shrinks the dot product with an independent vector, per codebook:
+#: E[q . x_hat] = s (q . x) with s = 1 - NMSE of the 4-D Gaussian codebook (Monte Carlo, 400k samples).
+#: Attention logits computed on packed keys are s times too small; the gain that restores the scale
+#: is 1 / s.
+KEY_SHRINKAGE = {"vq4d_64": 0.8136, "vq4d_256": 0.9010, "vq4d_4096": 0.9633}
+
 
 def row_bytes(fmt: str, head_dim: int) -> int:
     """Packed bytes per token for one tensor (K or V) in this format."""
@@ -181,6 +187,7 @@ class PhaseCodec:
         self.fmt = fmt
         self.D = int(head_dim)
         cb_name, self.block_dim, self.centroids, self.bits = PHASE_FORMATS[fmt]
+        self.codebook_name = cb_name
         self.n_blocks = self.D // self.block_dim
         self.n_bytes = row_bytes(fmt, self.D)
         self.device = device
@@ -209,6 +216,11 @@ class PhaseCodec:
     @property
     def fitted(self) -> bool:
         return self.mu_k is not None
+
+    @property
+    def key_gain(self) -> float:
+        """The attention gain that undoes this format's key shrinkage (1 / KEY_SHRINKAGE)."""
+        return 1.0 / KEY_SHRINKAGE[self.codebook_name]
 
     def reset(self) -> None:
         """Forget the gauge (a new sequence in the same state)."""
@@ -349,3 +361,16 @@ class PhaseCodec:
             r = rows[lo:lo + chunk]
             out[lo:lo + chunk] = fn(packed.index_select(0, r), rms.index_select(0, r), out_dtype)
         return out
+
+
+if __name__ == "__main__":
+    # Regenerate KEY_SHRINKAGE: how much each codebook shrinks the dot product with an independent
+    # vector, by Monte Carlo on the codebook's own source (a unit Gaussian in 4-D).
+    torch.manual_seed(20261231)
+    measured = {}
+    for fmt, (cb_name, block_dim, _, _) in PHASE_FORMATS.items():
+        codec = PhaseCodec(fmt, 16)
+        x = torch.randn(400000, block_dim)
+        xh = codec.cb[torch.cdist(x, codec.cb).argmin(1)]
+        measured[cb_name] = round(float((xh * x).sum(1).mean() / (x * x).sum(1).mean()), 4)
+    print("KEY_SHRINKAGE =", measured)

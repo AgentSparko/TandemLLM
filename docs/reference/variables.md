@@ -481,6 +481,7 @@ TandemEngine reads four families of settings. Engine switches are `QWEN38_*` var
 | `TANDEM_ENGINE_NEMOCHONK_MXFP8_CONVERT` | `1` | `engine/models/nemochonk/names.py` |
 | `TANDEM_ENGINE_NEMOCHONK_OFF_THINK_PAIR` | `1` | `engine/models/nemochonk/tokenizer.py` |
 | `TANDEM_ENGINE_NEMOCHONK_SMQA_KV` | `none` | `engine/models/nemochonk/describe.py` |
+| `TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN` | `none` | `engine/models/nemochonk/describe.py` |
 | `TANDEM_ENGINE_NEMOCHONK_VISION_FP32` | `1` | `engine/models/nemochonk/vision.py` |
 | `TANDEM_ENGINE_NEMOCHONK_WIDTHS` | `none` | `engine/models/nemochonk/describe.py` |
 | `TANDEM_ENGINE_NH_KV_FP8` | `0` | `engine/models/nemotron_h/engine.py` |
