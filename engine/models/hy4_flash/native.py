@@ -43,7 +43,7 @@ def _module():
         cpp = FK._CPP + _CPP
         _MOD = nb.load(f"hy4_native_{nb.tag(cpp, src)}", cpp_sources=[cpp], cuda_sources=[src],
                        functions=["hy4_vdense", "hy4_moe_gud_clamp", "hy4_pair_silu_rot_clamp", "hy4_prefill_gud",
-                                  "hy4_group_plan", "hy4_pair_rot", "hy4_prefill_gud_35",
+                                  "hy4_group_plan", "hy4_pair_rot", "hy4_prefill_gud_35", "hy4_prefill_gud_kb",
                                   "hy4_rot_in_multi", "hy4_mul_sigmoid_rot_in", "hy4_silu_mul_rot_in",
                                   "hy4_combine_rot_prefill",
                                   "hy4_zmat_score", "hy4_zmat_pv",
@@ -130,8 +130,21 @@ def _ws_get(key, shape, dtype, device):
         return t[:need_bytes].view(dtype).view(shape)
 
 
+def _bank_pair(bank) -> tuple[int, int] | None:
+    """Return `(gu_kb, dn_kb)` when all experts in `bank` share uniform gate/up and down bit-rates, else `None`."""
+    pair = getattr(bank, "_hy4_kb_pair", False)
+    if pair is not False:
+        return pair
+    from tools import exl3_linear as X
+    gu = {X.kb_of(bank.keep[9 * e + 3 * j].shape[2]) for e in range(bank.n) for j in (0, 1)}
+    dn = {X.kb_of(bank.keep[9 * e + 6].shape[2]) for e in range(bank.n)}
+    pair = (next(iter(gu)), next(iter(dn))) if len(gu) == 1 and len(dn) == 1 else None
+    bank._hy4_kb_pair = pair
+    return pair
+
+
 def _all_35(bank) -> bool:
-    return len(bank.ks) == 1 and bank.ks[0] == 35
+    return _bank_pair(bank) == (35, 35)
 
 
 def moe_gud_clamp(gt: torch.Tensor, ng: torch.Tensor, bank, xs: torch.Tensor, xd: torch.Tensor, lim: float) -> None:
@@ -141,7 +154,8 @@ def moe_gud_clamp(gt: torch.Tensor, ng: torch.Tensor, bank, xs: torch.Tensor, xd
 
 def moe_grouped_hy4(x: torch.Tensor, ids: torch.Tensor, bank, clamp: float | None = None) -> torch.Tensor:
     """SM121a fused prefill MoE: ascending-sorted `hy4_group_plan` + SMEM-staged coalesced `hy4_pair_rot` +
-    specialized kb=35 `hy4_prefill_gud_35` (zero YGU, coalesced XD) + `pre_group_gemm(down)` (0-bit diff)."""
+    specialized `gu_kb in {35, 4}` `hy4_prefill_gud_kb` (zero YGU, coalesced XD, zero-alloc `pf_workspace`) +
+    `pre_group_gemm(down, dn_kb)` (0-bit diff across `(35,35)`, `(35,4)`, `(4,4)`, `(4,5)`)."""
     from tools import fn_prefill_kernels as PK
     pk_mod = PK._module()
     M, S = ids.shape
@@ -149,7 +163,9 @@ def moe_grouped_hy4(x: torch.Tensor, ids: torch.Tensor, bank, clamp: float | Non
     G = bank.n
     mod = _module()
     lim = float(clamp) if (clamp is not None and clamp > 0) else 0.0
-    if _all_35(bank) and G <= 1024:
+    pair = _bank_pair(bank)
+    if pair is not None and pair[0] in (35, 4) and G <= 1024:
+        gu_kb, dn_kb = pair
         R = ((P + 15 * G + 15) // 16) * 16
         items = P // 64 + G
         dev = x.device
@@ -165,10 +181,10 @@ def moe_grouped_hy4(x: torch.Tensor, ids: torch.Tensor, bank, clamp: float | Non
         xh = _ws_get("xh_yd", (2, R, bank.H), torch.float16, dev)
         mod.hy4_pair_rot(x, S, cnt, pstart, iend16, dst, bank.tr, bank.kb, bank.su, bank.sv, xh)
         xd = _ws_get("xd", (1, R, bank.I), torch.float16, dev)
-        mod.hy4_prefill_gud_35(xh, cnt, pstart, iend64, bank.tr, bank.kb, bank.su, bank.sv, xd, items, lim)
+        mod.hy4_prefill_gud_kb(xh, cnt, pstart, iend64, bank.tr, bank.kb, bank.su, bank.sv, xd, items, gu_kb, lim)
         del xh
         yd = _ws_get("xh_yd", (P, bank.H), torch.float32, dev)
-        pk_mod.pre_group_gemm(xd, cnt, pstart, iend64, bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst, items, 4, 35)
+        pk_mod.pre_group_gemm(xd, cnt, pstart, iend64, bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst, items, 4, dn_kb)
         return yd
     from tools import fn_prefill_kernels as PK
     pk_mod = PK._module()
@@ -371,26 +387,33 @@ def moe_gu_stage_grouped(x: torch.Tensor, gt: torch.Tensor, ng: torch.Tensor, S:
 
 def moe_gud_clamp_wide(gt: torch.Tensor, ng: torch.Tensor, bank, xs: torch.Tensor, xd: torch.Tensor,
                        lim: float, gr: int = 16, max_g: int = 0) -> None:
-    """Fused wide gate|up + clamp + SiLU + down-stage (`GR=8/16/32`, sequential 8-row `red`, 4-CTA/SM kb35, 0-bit diff)."""
+    """Fused wide gate|up + clamp + SiLU + down-stage (`GR=8/16/32`, sequential 8-row `red`, 4-CTA/SM kb35/kb4, 0-bit diff)."""
     gr_cap = 8 if gr <= 8 else (16 if gr <= 16 else 32)
+    pair = _bank_pair(bank)
+    gu_kb = pair[0] if (pair is not None and pair[0] in (35, 4)) else 0
     _module().hy4_moe_gud_clamp_wide(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xs, xd,
-                                     bank.ks[-1], float(lim), gr_cap, int(max_g), _all_35(bank))
+                                     bank.ks[-1], float(lim), gr_cap, int(max_g), gu_kb)
 
 
 def moe_down_group_wide(gt: torch.Tensor, ng: torch.Tensor, bank, xd: torch.Tensor, yd: torch.Tensor,
                         gr: int = 16, max_g: int = 0) -> None:
-    """Wide streamed MoE down projection (`GR=8/16/32`, sequential 8-row `red`, 4-CTA/SM kb35, 0-bit diff)."""
+    """Wide streamed MoE down projection (`GR=8/16/32`, sequential 8-row `red`, 4-CTA/SM kb35/kb4/kb5, 0-bit diff)."""
     gr_cap = 8 if gr <= 8 else (16 if gr <= 16 else 32)
+    pair = _bank_pair(bank)
+    dn_kb = pair[1] if (pair is not None and pair[1] in (35, 4, 5)) else 0
     _module().hy4_moe_down_group_wide(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xd, yd,
-                                      bank.ks[-1], gr_cap, int(max_g), _all_35(bank))
+                                      bank.ks[-1], gr_cap, int(max_g), dn_kb)
 
 
 def moe_m1_fused(x: torch.Tensor, flat: torch.Tensor, bank, xs: torch.Tensor, xd: torch.Tensor,
                  yd: torch.Tensor, lim: float) -> None:
-    """M=1 fused MoE (`gu_stage_m1` + `gud_clamp_m1` + `down_m1`, 10.9 KB SMEM, 4-CTA/SM kb35, 0-bit diff)."""
+    """M=1 fused MoE (`gu_stage_m1` + `gud_clamp_m1` + `down_m1`, 4-CTA/SM kb35/kb4/kb5, 0-bit diff)."""
     x2 = x if (x.stride(1) == 1 and x.data_ptr() % 8 == 0) else x.contiguous()
+    pair = _bank_pair(bank)
+    gu_kb = pair[0] if (pair is not None and pair[0] in (35, 4)) else 0
+    dn_kb = pair[1] if (pair is not None and pair[1] in (35, 4, 5)) else 0
     _module().hy4_moe_m1_fused(x2, flat, bank.tr, bank.kb, bank.su, bank.sv, xs, xd, yd,
-                               bank.ks[-1], float(lim), _all_35(bank))
+                               bank.ks[-1], float(lim), gu_kb, dn_kb)
 
 
 def argmax_fp32(x: torch.Tensor, out: torch.Tensor) -> None:

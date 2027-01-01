@@ -432,17 +432,18 @@ void hy4_pair_rot(torch::Tensor x, int64_t S, torch::Tensor cnt, torch::Tensor p
 constexpr int HP5_RP = 132, HP5_GSH_U32 = 68;
 
 // ------------------------------------------------------------------- Variant Z: 256t (WN=2, WK=4, NTW=4, MT=4)
-// Keeps 2-ahead n1/n2 prefetch + 4-tile A-reuse + 28/32 cp.async lanes; adds kb=35 hoisted dq8_frac35_fast,
-// nr_tiles dead-MMA skip, split wn bar.sync in step=0..2, and coalesced SMEM-staged uint4 XD store.
-template <int MT, bool OVERLAY_RED = true>
-__device__ __forceinline__ void hy4_prefill_gemm_accum_35_z(
+// Keeps 2-ahead n1/n2 prefetch + 4-tile A-reuse + single-pass cp.async (28 lanes for kb=35, all 32 lanes for kb=4);
+// specializes KB in {35, 4} (hoisted dq8_frac35_fast for kb=35, aligned dq_tile<4> for kb=4), nr_tiles dead-MMA skip,
+// split wn bar.sync in step=0..2, and coalesced SMEM-staged uint4 XD store (50.0 KiB SMEM -> 2 CTAs/SM on SM121a).
+template <int KB, int MT, bool OVERLAY_RED = true>
+__device__ __forceinline__ void hy4_prefill_gemm_accum_kb_z(
         const __half* __restrict__ xh, int Kin, const uint32_t* __restrict__ T, int ldt,
         int cb, int nr, int nr_tiles, uint32_t mask_bits, uint32_t* smem) {
-    constexpr int TW = 28, WN = 2, WK = 4, ST = 3, NTW = 4;
-    constexpr int SW = NTW * TW;  // 112 u32 = 28 uint4
+    constexpr int TW = tile_u32(KB), WN = 2, WK = 4, ST = 3, NTW = 4;
+    constexpr int SW = NTW * TW;  // 112 u32 (28 uint4) for kb=35; 128 u32 (32 uint4) for kb=4
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int i0, i1, i2, o0;
-    hy4_dq35_init(lane, i0, i1, i2, o0);
+    int i0 = 0, i1 = 0, i2 = 0, o0 = 0;
+    if constexpr (KB == 35) hy4_dq35_init(lane, i0, i1, i2, o0);
     const int wn = warp % WN, wk = warp / WN;
     const int g = lane >> 2, t = lane & 3;
     uint32_t* stage = smem + (size_t)warp * ST * SW;
@@ -463,10 +464,18 @@ __device__ __forceinline__ void hy4_prefill_gemm_accum_35_z(
                 for (int c = 0; c < 4; ++c) acc[a][j][h][c] = 0.f;
 
     auto issue = [&](int kt, int buf) {
-        if (kt < k1 && lane < 28) {
-            const uint4* src = reinterpret_cast<const uint4*>(T + ((size_t)kt * ldt + nt0) * TW);
-            uint4* dst = reinterpret_cast<uint4*>(stage + buf * SW);
-            cp_async16(dst + lane, src + lane);
+        if constexpr (SW / 4 == 32) {
+            if (kt < k1) {
+                const uint4* src = reinterpret_cast<const uint4*>(T + ((size_t)kt * ldt + nt0) * TW);
+                uint4* dst = reinterpret_cast<uint4*>(stage + buf * SW);
+                cp_async16(dst + lane, src + lane);
+            }
+        } else {
+            if (kt < k1 && lane < SW / 4) {
+                const uint4* src = reinterpret_cast<const uint4*>(T + ((size_t)kt * ldt + nt0) * TW);
+                uint4* dst = reinterpret_cast<uint4*>(stage + buf * SW);
+                cp_async16(dst + lane, src + lane);
+            }
         }
         cp_commit();
     };
@@ -501,7 +510,8 @@ __device__ __forceinline__ void hy4_prefill_gemm_accum_35_z(
 #pragma unroll
         for (int j = 0; j < NTW; ++j) {
             FragB f0, f1;
-            dq8_frac35_fast(buf + j * TW, i0, i1, i2, o0, f0, f1);
+            if constexpr (KB == 35) dq8_frac35_fast(buf + j * TW, i0, i1, i2, o0, f0, f1);
+            else dq_tile<KB>(buf + j * TW, lane * 8, f0, f1);
 #pragma unroll
             for (int a = 0; a < MT; ++a) {
                 mma(acc[a][j][0], xa[a][0], xa[a][1], xa[a][2], xa[a][3], f0.r[0], f0.r[1]);
@@ -538,8 +548,8 @@ __device__ __forceinline__ void hy4_prefill_gemm_accum_35_z(
     }
 }
 
-template <int MT>
-__global__ void __launch_bounds__(256) hy4_prefill_gud_35_z_kernel(
+template <int KB, int MT>
+__global__ void __launch_bounds__(256) hy4_prefill_gud_kb_z_kernel(
         const __half* __restrict__ XH, int R, int H, int I,
         const int* __restrict__ CNT, const int* __restrict__ PSTART, const int* __restrict__ IEND, int G,
         MoEArgs a, __half* __restrict__ XD, float clim) {
@@ -570,7 +580,7 @@ __global__ void __launch_bounds__(256) hy4_prefill_gud_35_z_kernel(
     float* red = reinterpret_cast<float*>(smem);
     uint32_t* gsh32 = smem + (size_t)16 * MT * HP5_RP;
 
-    hy4_prefill_gemm_accum_35_z<MT>(XH + (size_t)r0 * H, H, a.tr[gi * 3 + 0], ldt, cb, nr, nr_tiles, mask_bits, smem);
+    hy4_prefill_gemm_accum_kb_z<KB, MT>(XH + (size_t)r0 * H, H, a.tr[gi * 3 + 0], ldt, cb, nr, nr_tiles, mask_bits, smem);
     {
         const uint2 sv = *reinterpret_cast<const uint2*>(a.sv[gi * 3 + 0] + n);
         const __half2 s01 = *reinterpret_cast<const __half2*>(&sv.x), s23 = *reinterpret_cast<const __half2*>(&sv.y);
@@ -587,7 +597,7 @@ __global__ void __launch_bounds__(256) hy4_prefill_gud_35_z_kernel(
     }
     __syncthreads();
 
-    hy4_prefill_gemm_accum_35_z<MT>(XH + ((size_t)R + r0) * H, H, a.tr[gi * 3 + 1], ldt, cb, nr, nr_tiles, mask_bits, smem);
+    hy4_prefill_gemm_accum_kb_z<KB, MT>(XH + ((size_t)R + r0) * H, H, a.tr[gi * 3 + 1], ldt, cb, nr, nr_tiles, mask_bits, smem);
     {
         const uint2 sv = *reinterpret_cast<const uint2*>(a.sv[gi * 3 + 1] + n);
         const __half2 s01 = *reinterpret_cast<const __half2*>(&sv.x), s23 = *reinterpret_cast<const __half2*>(&sv.y);
@@ -647,30 +657,50 @@ __global__ void __launch_bounds__(256) hy4_prefill_gud_35_z_kernel(
     }
 }
 
-void hy4_prefill_gud_35(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend,
-                        torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv,
-                        torch::Tensor xd, int64_t items, double lim) {
-    const at::cuda::OptionalCUDAGuard guard(xh.device());
-    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+template <int KB>
+static void hy4_launch_prefill_gud_kb_z(const __half* xh, int R, int H, int I, const int* cnt, const int* pstart,
+                                        const int* iend, int G, MoEArgs args, __half* xd, int64_t items, float clim,
+                                        cudaStream_t st) {
     constexpr int MT = 4;
-    const int R = xh.size(1), H = xh.size(2), I = xd.size(2), G = cnt.numel();
-    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.size(0) == 2 && R % 16 == 0 && H % 128 == 0, "xh");
-    TORCH_CHECK(xd.dtype() == torch::kHalf && xd.is_contiguous() && xd.size(0) == 1 && xd.size(1) == R && I % 128 == 0, "xd");
-    if (items == 0) return;
     constexpr size_t red_bytes = (size_t)16 * MT * HP5_RP * 4;       // 33,792 B
     constexpr size_t gsh_bytes = (size_t)16 * MT * HP5_GSH_U32 * 4;  // 17,408 B
     constexpr size_t smem = red_bytes + gsh_bytes;                    // 51,200 B (50.0 KiB)
-    const float clim = lim > 0.0 ? (float)at::BFloat16((float)lim) : 0.0f;
-    auto kern = hy4_prefill_gud_35_z_kernel<MT>;
-    static bool attr_z = false;
-    if (!attr_z) {
+    auto kern = hy4_prefill_gud_kb_z_kernel<KB, MT>;
+    static bool attr_set = false;
+    if (!attr_set) {
         cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        attr_z = true;
+        attr_set = true;
     }
     kern<<<dim3((int)(items * (I / 128))), dim3(256), smem, st>>>(
-        (const __half*)xh.data_ptr(), R, H, I, (const int*)cnt.data_ptr(), (const int*)pstart.data_ptr(),
-        (const int*)iend.data_ptr(), G, moe_args(tr, kb, su, sv), (__half*)xd.data_ptr(), clim);
+        xh, R, H, I, cnt, pstart, iend, G, args, xd, clim);
+}
+
+void hy4_prefill_gud_kb(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend,
+                        torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv,
+                        torch::Tensor xd, int64_t items, int64_t gu_kb, double lim) {
+    const at::cuda::OptionalCUDAGuard guard(xh.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int R = xh.size(1), H = xh.size(2), I = xd.size(2), G = cnt.numel();
+    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.size(0) == 2 && R % 16 == 0 && H % 128 == 0, "xh");
+    TORCH_CHECK(xd.dtype() == torch::kHalf && xd.is_contiguous() && xd.size(0) == 1 && xd.size(1) == R && I % 128 == 0, "xd");
+    TORCH_CHECK(gu_kb == 35 || gu_kb == 4, "hy4_prefill_gud_kb supports gu_kb 35 or 4");
+    if (items == 0) return;
+    const float clim = lim > 0.0 ? (float)at::BFloat16((float)lim) : 0.0f;
+    const MoEArgs args = moe_args(tr, kb, su, sv);
+    if (gu_kb == 35) {
+        hy4_launch_prefill_gud_kb_z<35>((const __half*)xh.data_ptr(), R, H, I, (const int*)cnt.data_ptr(),
+            (const int*)pstart.data_ptr(), (const int*)iend.data_ptr(), G, args, (__half*)xd.data_ptr(), items, clim, st);
+    } else {
+        hy4_launch_prefill_gud_kb_z<4>((const __half*)xh.data_ptr(), R, H, I, (const int*)cnt.data_ptr(),
+            (const int*)pstart.data_ptr(), (const int*)iend.data_ptr(), G, args, (__half*)xd.data_ptr(), items, clim, st);
+    }
+}
+
+void hy4_prefill_gud_35(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend,
+                        torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv,
+                        torch::Tensor xd, int64_t items, double lim) {
+    hy4_prefill_gud_kb(xh, cnt, pstart, iend, tr, kb, su, sv, xd, items, 35, lim);
 }
 
 // ------------------------------------------------------------------- SPD-374: Fused prefill EXL3 input rotations (0-bit diff)

@@ -1088,10 +1088,11 @@ __global__ void __launch_bounds__(32 * WARPS) hy4_moe_down_group_wide_kernel(con
     }
 }
 
-// Dedicated kb==35 specialization with __launch_bounds__(128, 4) (<=128 regs -> 4 CTAs/SM = 16 warps/SM on GB10!)
+// Dedicated single-rate specializations with __launch_bounds__(128, 4) (<=128 regs -> 4 CTAs/SM = 16 warps/SM on GB10!)
 // Eliminates the 10-case kb switch & mat-loop unrolling that pushed the generic kernel to 244 regs (2 CTAs/SM).
-template <int ST, int WARPS, int MT, int GR_MAX>
-__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_wide_kb35_kernel(const int* __restrict__ G,
+// Instantiated independently for GU in {35, 4} and DN in {35, 4, 5} so mixed (35,4)/(4,4)/(4,5) layers stay at 4 CTAs/SM.
+template <int KB, int ST, int WARPS, int MT, int GR_MAX>
+__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_wide_kb_kernel(const int* __restrict__ G,
         const int* __restrict__ NG, MoEArgs a, const __half* __restrict__ XS, __half* __restrict__ XD,
         int H, int I, int gsh_off, float clim) {
     extern __shared__ uint32_t smem[];
@@ -1104,12 +1105,12 @@ __global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_wide_kb35_ker
 #pragma unroll 1
     for (int mat = 0; mat < 2; ++mat) {
         if (mat) __syncthreads();
-        hy4_moe_gud_clamp_wide_body<35, ST, WARPS, MT, GR_MAX>(grp, cb, mat, a, XS, XD, H, I, smem, gsh, clim);
+        hy4_moe_gud_clamp_wide_body<KB, ST, WARPS, MT, GR_MAX>(grp, cb, mat, a, XS, XD, H, I, smem, gsh, clim);
     }
 }
 
-template <int ST, int WARPS, int MT, int GR_MAX>
-__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_group_wide_kb35_kernel(const int* __restrict__ G,
+template <int KB, int ST, int WARPS, int MT, int GR_MAX>
+__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_group_wide_kb_kernel(const int* __restrict__ G,
         const int* __restrict__ NG, MoEArgs a, const __half* __restrict__ XD, float* __restrict__ YD, int H, int I) {
     extern __shared__ uint32_t smem[];
     pdl_wait();
@@ -1117,12 +1118,28 @@ __global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_group_wide_kb35_ke
     if ((int)blockIdx.y >= NG[0]) return;
     const int* grp = G + (size_t)blockIdx.y * (2 + HY4_MOE_MAX_GR);
     const int cb = blockIdx.x;
-    hy4_moe_down_wide_body<35, ST, WARPS, MT, GR_MAX>(grp, cb, a, XD, YD, H, I, smem);
+    hy4_moe_down_wide_body<KB, ST, WARPS, MT, GR_MAX>(grp, cb, a, XD, YD, H, I, smem);
+}
+
+template <int KB, int GR_MAX>
+static void hy4_launch_gud_wide_kb(const int* g, const int* ng, MoEArgs args, const __half* xs, __half* xd,
+                                   int H, int I, int gy, size_t smem, int gsh_off, float clim, cudaStream_t st) {
+    auto kern = hy4_moe_gud_clamp_wide_kb_kernel<KB, 3, 4, 1, GR_MAX>;
+    moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
+    launch(kern, dim3(I / 128, gy), dim3(128), smem, st, g, ng, args, xs, xd, H, I, gsh_off, clim);
+}
+
+template <int KB, int GR_MAX>
+static void hy4_launch_down_wide_kb(const int* g, const int* ng, MoEArgs args, const __half* xd, float* yd,
+                                    int H, int I, int gy, size_t smem, cudaStream_t st) {
+    auto kern = hy4_moe_down_group_wide_kb_kernel<KB, 3, 4, 1, GR_MAX>;
+    moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
+    launch(kern, dim3(H / 128, gy), dim3(128), smem, st, g, ng, args, xd, yd, H, I);
 }
 
 void hy4_moe_gud_clamp_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr, torch::Tensor kb, torch::Tensor su,
                             torch::Tensor sv, torch::Tensor xs, torch::Tensor xd, int64_t kbmax, double lim,
-                            int64_t gr_cap, int64_t max_g, bool all35) {
+                            int64_t gr_cap, int64_t max_g, int64_t spec_kb) {
     const at::cuda::OptionalCUDAGuard guard(xs.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
     const int P = xd.size(0), I = xd.size(1), H = xs.size(2);
@@ -1130,48 +1147,56 @@ void hy4_moe_gud_clamp_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr,
     TORCH_CHECK(gr_cap == 8 || gr_cap == 16 || gr_cap == 32, "gr_cap 8/16/32");
     TORCH_CHECK(xs.dtype() == torch::kHalf && xs.is_contiguous() && xs.size(0) >= P && xs.size(1) == 2, "xs");
     TORCH_CHECK(xd.dtype() == torch::kHalf && xd.is_contiguous() && H % 128 == 0 && I % 128 == 0, "xd");
-    const size_t stages = (size_t)4 * 3 * (8 * tile_u32((int)kbmax) + (size_t)gr_cap * 8) * 4;
+    const int eff_kb = (spec_kb == 35 || spec_kb == 4) ? (int)spec_kb : (int)kbmax;
+    const size_t stages = (size_t)4 * 3 * (8 * tile_u32(eff_kb) + (size_t)gr_cap * 8) * 4;
     const size_t red = (size_t)4 * 8 * 128 * 4;
     const size_t base = ((stages > red ? stages : red) + 15) / 16 * 16;
     const size_t smem = base + (size_t)gr_cap * 32 * 2 * 4;
     TORCH_CHECK(smem <= 96 * 1024, "hy4_moe_gud_clamp_wide smem");
     const int gy = (max_g > 0 && max_g < P) ? (int)max_g : P;
     const float clim = lim > 0.0 ? (float)at::BFloat16((float)lim) : 0.0f;
-    if (all35 && gr_cap == 16) {
-        auto kern = hy4_moe_gud_clamp_wide_kb35_kernel<3, 4, 1, 16>;
-        moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
-        launch(kern, dim3(I / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
+    const MoEArgs args = moe_args(tr, kb, su, sv);
+    if (spec_kb == 35 && gr_cap == 16) {
+        hy4_launch_gud_wide_kb<35, 16>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, gy, smem, (int)(base / 4), clim, st);
         return;
     }
-    if (all35 && gr_cap == 8) {
-        auto kern = hy4_moe_gud_clamp_wide_kb35_kernel<3, 4, 1, 8>;
-        moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
-        launch(kern, dim3(I / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
+    if (spec_kb == 35 && gr_cap == 8) {
+        hy4_launch_gud_wide_kb<35, 8>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, gy, smem, (int)(base / 4), clim, st);
+        return;
+    }
+    if (spec_kb == 4 && gr_cap == 16) {
+        hy4_launch_gud_wide_kb<4, 16>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, gy, smem, (int)(base / 4), clim, st);
+        return;
+    }
+    if (spec_kb == 4 && gr_cap == 8) {
+        hy4_launch_gud_wide_kb<4, 8>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, gy, smem, (int)(base / 4), clim, st);
         return;
     }
     if (gr_cap == 8) {
         auto kern = hy4_moe_gud_clamp_wide_kernel<3, 4, 1, 8>;
         moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
         launch(kern, dim3(I / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
+            args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
     } else if (gr_cap == 16) {
         auto kern = hy4_moe_gud_clamp_wide_kernel<3, 4, 1, 16>;
         moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
         launch(kern, dim3(I / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
+            args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
     } else {
         auto kern = hy4_moe_gud_clamp_wide_kernel<3, 4, 2, 32>;
         moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
         launch(kern, dim3(I / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
+            args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, (int)(base / 4), clim);
     }
 }
 
 void hy4_moe_down_group_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr, torch::Tensor kb, torch::Tensor su,
                              torch::Tensor sv, torch::Tensor xd, torch::Tensor yd, int64_t kbmax,
-                             int64_t gr_cap, int64_t max_g, bool all35) {
+                             int64_t gr_cap, int64_t max_g, int64_t spec_kb) {
     const at::cuda::OptionalCUDAGuard guard(xd.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
     const int P = xd.size(0), I = xd.size(1), H = yd.size(1);
@@ -1179,40 +1204,58 @@ void hy4_moe_down_group_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr
     TORCH_CHECK(gr_cap == 8 || gr_cap == 16 || gr_cap == 32, "gr_cap 8/16/32");
     TORCH_CHECK(xd.dtype() == torch::kHalf && xd.is_contiguous() && yd.dtype() == torch::kFloat && yd.is_contiguous(), "xd/yd");
     TORCH_CHECK(H % 128 == 0 && I % 128 == 0 && yd.size(0) == P, "shapes");
-    const size_t stages = (size_t)4 * 3 * (8 * tile_u32((int)kbmax) + (size_t)gr_cap * 8) * 4;
+    const int eff_kb = (spec_kb == 35 || spec_kb == 4 || spec_kb == 5) ? (int)spec_kb : (int)kbmax;
+    const size_t stages = (size_t)4 * 3 * (8 * tile_u32(eff_kb) + (size_t)gr_cap * 8) * 4;
     const size_t red = (size_t)4 * 8 * 128 * 4;
     const size_t smem = stages > red ? stages : red;
     TORCH_CHECK(smem <= 96 * 1024, "hy4_moe_down_group_wide smem");
     const int gy = (max_g > 0 && max_g < P) ? (int)max_g : P;
-    if (all35 && gr_cap == 16) {
-        auto kern = hy4_moe_down_group_wide_kb35_kernel<3, 4, 1, 16>;
-        moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
-        launch(kern, dim3(H / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+    const MoEArgs args = moe_args(tr, kb, su, sv);
+    if (spec_kb == 35 && gr_cap == 16) {
+        hy4_launch_down_wide_kb<35, 16>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I, gy, smem, st);
         return;
     }
-    if (all35 && gr_cap == 8) {
-        auto kern = hy4_moe_down_group_wide_kb35_kernel<3, 4, 1, 8>;
-        moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
-        launch(kern, dim3(H / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+    if (spec_kb == 35 && gr_cap == 8) {
+        hy4_launch_down_wide_kb<35, 8>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I, gy, smem, st);
+        return;
+    }
+    if (spec_kb == 4 && gr_cap == 16) {
+        hy4_launch_down_wide_kb<4, 16>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I, gy, smem, st);
+        return;
+    }
+    if (spec_kb == 4 && gr_cap == 8) {
+        hy4_launch_down_wide_kb<4, 8>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I, gy, smem, st);
+        return;
+    }
+    if (spec_kb == 5 && gr_cap == 16) {
+        hy4_launch_down_wide_kb<5, 16>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I, gy, smem, st);
+        return;
+    }
+    if (spec_kb == 5 && gr_cap == 8) {
+        hy4_launch_down_wide_kb<5, 8>((const int*)g.data_ptr(), (const int*)ng.data_ptr(), args,
+            (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I, gy, smem, st);
         return;
     }
     if (gr_cap == 8) {
         auto kern = hy4_moe_down_group_wide_kernel<3, 4, 1, 8>;
         moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
         launch(kern, dim3(H / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+            args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
     } else if (gr_cap == 16) {
         auto kern = hy4_moe_down_group_wide_kernel<3, 4, 1, 16>;
         moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
         launch(kern, dim3(H / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+            args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
     } else {
         auto kern = hy4_moe_down_group_wide_kernel<3, 4, 2, 32>;
         moe_group_attrs(kern, (int)cudaSharedmemCarveoutMaxShared);
         launch(kern, dim3(H / 128, gy), dim3(128), smem, st, (const int*)g.data_ptr(), (const int*)ng.data_ptr(),
-            moe_args(tr, kb, su, sv), (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+            args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
     }
 }
 
@@ -1424,8 +1467,8 @@ __global__ void __launch_bounds__(32 * WARPS) hy4_moe_down_m1_kernel(const int* 
     }
 }
 
-template <int ST, int WARPS>
-__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_m1_kb35_kernel(const int* __restrict__ IDS,
+template <int KB, int ST, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_m1_kb_kernel(const int* __restrict__ IDS,
         MoEArgs a, const __half* __restrict__ XS, __half* __restrict__ XD, int H, int I, float clim) {
     extern __shared__ uint32_t smem[];
     pdl_wait();
@@ -1440,7 +1483,7 @@ __global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_m1_kb35_kerne
     for (int mat = 0; mat < 2; ++mat) {
         if (mat) __syncthreads();
         const __half* arow = XS + ((size_t)p * 2 + mat) * H;
-        hy4_moe_m1_gemm<35, ST, WARPS>(a.tr[e * 3 + mat], I / 16, cb, H, arow, smem, red);
+        hy4_moe_m1_gemm<KB, ST, WARPS>(a.tr[e * 3 + mat], I / 16, cb, H, arow, smem, red);
         if (warp == 0) {
             float v0, v1, v2, v3;
             red_rot<WARPS>(red, lane, v0, v1, v2, v3);
@@ -1480,8 +1523,8 @@ __global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_gud_clamp_m1_kb35_kerne
     }
 }
 
-template <int ST, int WARPS>
-__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_m1_kb35_kernel(const int* __restrict__ IDS,
+template <int KB, int ST, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_m1_kb_kernel(const int* __restrict__ IDS,
         MoEArgs a, const __half* __restrict__ XD, float* __restrict__ YD, int H, int I) {
     extern __shared__ uint32_t smem[];
     pdl_wait();
@@ -1491,7 +1534,7 @@ __global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_m1_kb35_kernel(con
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float* red = reinterpret_cast<float*>(smem);
     const __half* arow = XD + (size_t)p * I;
-    hy4_moe_m1_gemm<35, ST, WARPS>(a.tr[e * 3 + 2], H / 16, cb, I, arow, smem, red);
+    hy4_moe_m1_gemm<KB, ST, WARPS>(a.tr[e * 3 + 2], H / 16, cb, I, arow, smem, red);
     if (warp == 0) {
         float v0, v1, v2, v3;
         red_rot<WARPS>(red, lane, v0, v1, v2, v3);
@@ -1506,7 +1549,7 @@ __global__ void __launch_bounds__(32 * WARPS, 4) hy4_moe_down_m1_kb35_kernel(con
 
 void hy4_moe_m1_fused(torch::Tensor x, torch::Tensor ids, torch::Tensor tr, torch::Tensor kb, torch::Tensor su,
                       torch::Tensor sv, torch::Tensor xs, torch::Tensor xd, torch::Tensor yd,
-                      int64_t kbmax, double lim, bool all35) {
+                      int64_t kbmax, double lim, int64_t gu_kb, int64_t dn_kb) {
     const at::cuda::OptionalCUDAGuard guard(x.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
     const int k = (int)ids.numel(), H = (int)x.size(1), I = (int)xd.size(1);
@@ -1518,19 +1561,35 @@ void hy4_moe_m1_fused(torch::Tensor x, torch::Tensor ids, torch::Tensor tr, torc
     const MoEArgs args = moe_args(tr, kb, su, sv);
     launch(hy4_moe_gu_stage_m1_kernel, dim3(k), dim3(128), 0, st,
         (const __nv_bfloat16*)x.data_ptr(), (const int*)ids.data_ptr(), args, (__half*)xs.data_ptr(), H);
-    const size_t stages = (size_t)4 * 3 * (8 * tile_u32((int)kbmax) + 8) * 4;
     const size_t red = (size_t)4 * 128 * 4;
-    const size_t smem = stages > red ? stages : red;
+    const int eff_gu = (gu_kb == 35 || gu_kb == 4) ? (int)gu_kb : (int)kbmax;
+    const int eff_dn = (dn_kb == 35 || dn_kb == 4 || dn_kb == 5) ? (int)dn_kb : (int)kbmax;
+    const size_t st_gu = (size_t)4 * 3 * (8 * tile_u32(eff_gu) + 8) * 4;
+    const size_t st_dn = (size_t)4 * 3 * (8 * tile_u32(eff_dn) + 8) * 4;
+    const size_t smem_gu = st_gu > red ? st_gu : red;
+    const size_t smem_dn = st_dn > red ? st_dn : red;
     const float clim = lim > 0.0 ? (float)at::BFloat16((float)lim) : 0.0f;
-    if (all35) {
-        launch(hy4_moe_gud_clamp_m1_kb35_kernel<3, 4>, dim3(I / 128, k), dim3(128), smem, st,
+    if (gu_kb == 35) {
+        launch(hy4_moe_gud_clamp_m1_kb_kernel<35, 3, 4>, dim3(I / 128, k), dim3(128), smem_gu, st,
             (const int*)ids.data_ptr(), args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, clim);
-        launch(hy4_moe_down_m1_kb35_kernel<3, 4>, dim3(H / 128, k), dim3(128), smem, st,
+    } else if (gu_kb == 4) {
+        launch(hy4_moe_gud_clamp_m1_kb_kernel<4, 3, 4>, dim3(I / 128, k), dim3(128), smem_gu, st,
+            (const int*)ids.data_ptr(), args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, clim);
+    } else {
+        launch(hy4_moe_gud_clamp_m1_kernel<3, 4>, dim3(I / 128, k), dim3(128), smem_gu, st,
+            (const int*)ids.data_ptr(), args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, clim);
+    }
+    if (dn_kb == 35) {
+        launch(hy4_moe_down_m1_kb_kernel<35, 3, 4>, dim3(H / 128, k), dim3(128), smem_dn, st,
+            (const int*)ids.data_ptr(), args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+    } else if (dn_kb == 4) {
+        launch(hy4_moe_down_m1_kb_kernel<4, 3, 4>, dim3(H / 128, k), dim3(128), smem_dn, st,
+            (const int*)ids.data_ptr(), args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
+    } else if (dn_kb == 5) {
+        launch(hy4_moe_down_m1_kb_kernel<5, 3, 4>, dim3(H / 128, k), dim3(128), smem_dn, st,
             (const int*)ids.data_ptr(), args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
     } else {
-        launch(hy4_moe_gud_clamp_m1_kernel<3, 4>, dim3(I / 128, k), dim3(128), smem, st,
-            (const int*)ids.data_ptr(), args, (const __half*)xs.data_ptr(), (__half*)xd.data_ptr(), H, I, clim);
-        launch(hy4_moe_down_m1_kernel<3, 4>, dim3(H / 128, k), dim3(128), smem, st,
+        launch(hy4_moe_down_m1_kernel<3, 4>, dim3(H / 128, k), dim3(128), smem_dn, st,
             (const int*)ids.data_ptr(), args, (const __half*)xd.data_ptr(), (float*)yd.data_ptr(), H, I);
     }
 }

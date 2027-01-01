@@ -5,6 +5,7 @@ void hy4_prefill_gud(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, 
 void hy4_group_plan(torch::Tensor sorted_e, torch::Tensor order, int64_t G, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor raw_start, torch::Tensor iend16, torch::Tensor iend64, torch::Tensor dst);
 void hy4_pair_rot(torch::Tensor x, int64_t S, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend16, torch::Tensor dst, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xh);
 void hy4_prefill_gud_35(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xd, int64_t items, double lim);
+void hy4_prefill_gud_kb(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xd, int64_t items, int64_t gu_kb, double lim);
 void hy4_rot_in_multi(torch::Tensor x, torch::Tensor suh0, torch::Tensor suh1, c10::optional<torch::Tensor> suh2, torch::Tensor xh0, torch::Tensor xh1, c10::optional<torch::Tensor> xh2);
 void hy4_mul_sigmoid_rot_in(torch::Tensor x, torch::Tensor g, torch::Tensor suh, torch::Tensor xh);
 void hy4_silu_mul_rot_in(torch::Tensor g, torch::Tensor u, torch::Tensor suh, torch::Tensor xh);
@@ -18,9 +19,9 @@ void hy4_dense_rows_wide_xh(torch::Tensor xh, torch::Tensor t, torch::Tensor svh
 void hy4_moe_groups_wide(torch::Tensor ids, torch::Tensor order, torch::Tensor g, torch::Tensor ng, int64_t gr);
 void hy4_moe_sort_groups_wide(torch::Tensor ids, int64_t E, torch::Tensor g, torch::Tensor ng, int64_t gr);
 void hy4_moe_gu_stage_grouped(torch::Tensor x, torch::Tensor g, torch::Tensor ng, int64_t S, int64_t max_g, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xs);
-void hy4_moe_gud_clamp_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xs, torch::Tensor xd, int64_t kbmax, double lim, int64_t gr_cap, int64_t max_g, bool all35);
-void hy4_moe_down_group_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xd, torch::Tensor yd, int64_t kbmax, int64_t gr_cap, int64_t max_g, bool all35);
-void hy4_moe_m1_fused(torch::Tensor x, torch::Tensor ids, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xs, torch::Tensor xd, torch::Tensor yd, int64_t kbmax, double lim, bool all35);
+void hy4_moe_gud_clamp_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xs, torch::Tensor xd, int64_t kbmax, double lim, int64_t gr_cap, int64_t max_g, int64_t spec_kb);
+void hy4_moe_down_group_wide(torch::Tensor g, torch::Tensor ng, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xd, torch::Tensor yd, int64_t kbmax, int64_t gr_cap, int64_t max_g, int64_t spec_kb);
+void hy4_moe_m1_fused(torch::Tensor x, torch::Tensor ids, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xs, torch::Tensor xd, torch::Tensor yd, int64_t kbmax, double lim, int64_t gu_kb, int64_t dn_kb);
 void hy4_argmax_fp32(torch::Tensor x, torch::Tensor out);
 void hy4_idx_logits_decode_full(torch::Tensor qi, torch::Tensor gk_or_ptrs, torch::Tensor bgk, torch::Tensor cidx, torch::Tensor gmax, torch::Tensor bok, torch::Tensor lane, int64_t layer_off, torch::Tensor wsc, torch::Tensor logit_out, int64_t gcap, int64_t bg, bool multi);
 void hy4_commit_multi(torch::Tensor meta, int64_t max_block, torch::Tensor blat, torch::Tensor bik, torch::Tensor bgk, c10::optional<torch::Tensor> pick_q, c10::optional<torch::Tensor> pick_ok, torch::Tensor sidx, torch::Tensor widx, int64_t rr, int64_t Wn);
