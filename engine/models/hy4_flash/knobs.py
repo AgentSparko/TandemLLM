@@ -78,4 +78,7 @@ KNOBS: dict[str, tuple] = {
     'HY4_ZMAT': ('1', 'engine/models/hy4_flash/engine.py'),
     # SPD-374: layer-major text prefill window size in rows (8192 = 2x4096, 0-bit diff, WINDOW_GRANT-gated; 0 off)
     'HY4_PF_WINDOW': ('8192', 'engine/models/hy4_flash/serving.py'),
+    # Opt-in SM121a native FP8 E4M3 prefill (direct mul1->E4M3 dense slabs + hybrid FP8 gate/up MoE with exact FP16
+    # down, M >= 512; default 0 preserves exact bit-equal FP16 prompt order, 1 trades <0.01 KL for higher prefill tok/s)
+    'HY4_PF_FP8': ('0', 'engine/models/hy4_flash/serving.py'),
 }

@@ -160,6 +160,12 @@ def window(fn, toks: list, st, head: bool = True, snap=None) -> tuple:
             "full": full, "reads": reads[ci], "h": h, "pend": None, "rope": rope,
         })
 
+    pf8 = None
+    if getattr(fn, "prefill_fp8", False):
+        from engine.models.hy4_flash import prefill_fp8 as _PF8
+        if _PF8.available(dev):
+            pf8 = _PF8
+            pf8.slab_cache_on()
     X.slab_cache_on()
     try:
         with NV.pf_workspace():
@@ -178,6 +184,8 @@ def window(fn, toks: list, st, head: bool = True, snap=None) -> tuple:
                     for c, (x, post), y in zip(cs, xs, ys):
                         c["pend"] = (y, post)
                 X.slab_cache_clear()
+                if pf8 is not None:
+                    pf8.slab_cache_clear()
                 if li + 1 < cfg.num_hidden_layers:
                     fn._yield_layer()
     except Exception:
@@ -185,6 +193,8 @@ def window(fn, toks: list, st, head: bool = True, snap=None) -> tuple:
         raise
     finally:
         X.slab_cache_off()
+        if pf8 is not None:
+            pf8.slab_cache_off()
 
     hs = [fn._final_v2(c["h"], c["pend"]) for c in cs]
     last_tail = cs[-1]["full"][-n_ctx:]

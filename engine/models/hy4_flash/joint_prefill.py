@@ -157,6 +157,12 @@ def _joint(fn, jobs: list, need_head: list[bool] | None = None) -> list:
                 ids = fn.hashes[li].ids(b[5])
                 reads[k][li] = fn._submit_engram(li, ids)
     cs = [fn._v2_begin(t, st, reads=r) for t, (_, st), r in zip(toks, jobs, reads)]
+    pf8 = None
+    if getattr(fn, "prefill_fp8", False):
+        from engine.models.hy4_flash import prefill_fp8 as _PF8
+        if _PF8.available(fn.device):
+            pf8 = _PF8
+            pf8.slab_cache_on()
     X.slab_cache_on()
     from engine.models.hy4_flash import native as NV
     try:
@@ -173,10 +179,14 @@ def _joint(fn, jobs: list, need_head: list[bool] | None = None) -> list:
                     for c, (x, post), y in zip(cs, xs, ys):
                         c["pend"] = (y, post)
                 X.slab_cache_clear()
+                if pf8 is not None:
+                    pf8.slab_cache_clear()
                 if li + 1 < cfg.num_hidden_layers:
                     fn._yield_layer()
     finally:
         X.slab_cache_off()
+        if pf8 is not None:
+            pf8.slab_cache_off()
     res = []
     for k, c in enumerate(cs):
         hidden = fn._v2_end(c)

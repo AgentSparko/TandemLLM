@@ -37,6 +37,7 @@ MODULES = ("engine/models/hy4_flash/__init__.py", "engine/models/hy4_flash/confi
            "engine/models/hy4_flash/dfly.py", "engine/models/hy4_flash/table.py", "engine/models/hy4_flash/pack.py",
            "engine/models/hy4_flash/load.py", "engine/models/hy4_flash/joint_prefill.py",
            "engine/models/hy4_flash/layer_major.py",
+           "engine/models/hy4_flash/prefill_fp8.py",
            "engine/models/hy4_flash/vision.py", "engine/vision.py",
            "engine/models/flashnext/ref.py", "engine/models/flashnext/ple.py", "engine/settings.py")
 #: the model's name in ops/prices/ and models/
@@ -769,6 +770,7 @@ def build(path: str, max_len: int, tok=None, mark=lambda stage: None, log=print,
     eng.joint_graph = _S.get("HY4_JOINT_GRAPH") == "1"
     eng.pack_graph = _S.get("HY4_PACK_GRAPH") == "1"
     eng.opt_zmat = _S.get("HY4_ZMAT") == "1"
+    eng.prefill_fp8 = _S.get("HY4_PF_FP8") == "1"
     from engine.models.hy4_flash import kernels as _K
     _K.HC_FUSED_MIN = int(_S.get("HY4_HC_FUSED_MIN") or 0)
     # R83: every packed projection of the prompt pass checked in its prompt order once a shape, here: a shape whose

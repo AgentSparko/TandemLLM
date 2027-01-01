@@ -364,6 +364,8 @@ class Hy4FlashEngine(Hy4FlashRef):
         self.prefill_fast = True
         #: SPD-347 (HY4_JOINT_PREFILL): a prefill burst's prompts in one pass (joint_prefill.py)
         self.joint_prefill = True
+        #: Opt-in SM121a FP8 E4M3 prefill (HY4_PF_FP8=1, default False: 0-bit diff when off)
+        self.prefill_fp8 = False
         #: SPD-365 / SPD-367: bit-equal Hy4 kernel paths (toggleable for A/B proofs)
         self.opt_mm_big = True
         self.opt_mla_qt = 3
@@ -519,6 +521,12 @@ class Hy4FlashEngine(Hy4FlashRef):
                 FK.dense_rows(x[i:j], w, out=y[i:j])
         return y
 
+    def _use_pf_fp8(self, w, M: int, K: int) -> bool:
+        if not (self.prefill_fp8 and self.kernels and self.dtype == torch.bfloat16 and self.device.type == "cuda"):
+            return False
+        from engine.models.hy4_flash import prefill_fp8 as PF8
+        return PF8.available(self.device) and PF8.can_dense_fp8(w, M, K)
+
     def lin_prompt(self, x: torch.Tensor, w) -> torch.Tensor:
         """R83: a packed projection of the prompt pass in the prompt order (tools/exl3_rows.py: S1 w8 at every row count,
         the skinny GEMM to its CROSS rows and the slab's s1 above, a 3.5-bit projection the slab at every row count), so a
@@ -526,10 +534,15 @@ class Hy4FlashEngine(Hy4FlashRef):
         pass and the drafter keep `lin1` and `lin`. A plain weight, and off the kernels, as `lin`."""
         if not (self.kernels and hasattr(w, "bf16_cached") and x.dtype == torch.bfloat16):
             return self.lin(x, w)
-        from tools import exl3_rows as R
         x2 = x.reshape(-1, x.shape[-1])
         if x2.shape[-1] < w.K:
             x2 = F.pad(x2, (0, w.K - x2.shape[-1]))
+        if self._use_pf_fp8(w, int(x2.shape[0]), int(x2.shape[1])):
+            from engine.models.hy4_flash import prefill_fp8 as PF8
+            y = PF8.linear_fp8(x2, w)
+            n = self.cuts.get(id(w))
+            return (y if n is None else y[:, :n]).view(*x.shape[:-1], -1)
+        from tools import exl3_rows as R
         y = R.linear(x2.contiguous(), w)
         n = self.cuts.get(id(w))
         return (y if n is None else y[:, :n]).view(*x.shape[:-1], -1)
@@ -572,6 +585,15 @@ class Hy4FlashEngine(Hy4FlashRef):
         """SPD-374: read `x` once for 2 or 3 EXL3 weights sharing `x`, feeding pre-rotated `xh` to `R.slab` (0-bit diff)."""
         x2 = x.reshape(-1, x.shape[-1])
         M, K = x2.shape
+        if (len(ws) in (2, 3) and self.prefill_fp8 and K <= 20480
+                and all(self._use_pf_fp8(w, M, K) and w.suh.shape[0] == 1 for w in ws)):
+            from engine.models.hy4_flash import prefill_fp8 as PF8
+            ys = PF8.linear_multi_fp8(x2, ws)
+            out = []
+            for w, y in zip(ws, ys):
+                n = self.cuts.get(id(w))
+                out.append((y if n is None else y[:, :n]).view(*x.shape[:-1], -1))
+            return out
         if len(ws) in (2, 3) and all(self._can_slab_fused(M, K, w) for w in ws):
             from tools import exl3_rows as R
             for w in ws:
@@ -586,6 +608,9 @@ class Hy4FlashEngine(Hy4FlashRef):
         x2 = x.reshape(-1, x.shape[-1])
         g2 = g.reshape(-1, g.shape[-1])
         M, K = x2.shape
+        if self._ms and self._use_pf_fp8(w, M, K) and w.suh.shape[0] == 1 and id(w) not in self.cuts:
+            from engine.models.hy4_flash import prefill_fp8 as PF8
+            return PF8.mul_sigmoid_linear_fp8(x2, g2, w).view(*x.shape[:-1], -1)
         if self._ms and self._can_slab_fused(M, K, w):
             from tools import exl3_rows as R
             R.bind(w)
@@ -599,6 +624,9 @@ class Hy4FlashEngine(Hy4FlashRef):
         g2 = g.reshape(-1, g.shape[-1])
         u2 = u.reshape(-1, u.shape[-1])
         M, K = g2.shape
+        if self._use_pf_fp8(w, M, K) and w.suh.shape[0] == 1 and id(w) not in self.cuts:
+            from engine.models.hy4_flash import prefill_fp8 as PF8
+            return PF8.silu_mul_linear_fp8(g2, u2, w).view(*g.shape[:-1], -1)
         if self._can_slab_fused(M, K, w):
             from tools import exl3_rows as R
             R.bind(w)
@@ -610,6 +638,9 @@ class Hy4FlashEngine(Hy4FlashRef):
         """SPD-374: fused ascending-ID `moe_combine` + EXL3 `rot_in` + `R.slab(w)` (0-bit diff)."""
         M = idx.shape[0]
         K = yd.shape[1]
+        if self._use_pf_fp8(w, M, K) and w.suh.shape[0] == 1 and id(w) not in self.cuts:
+            from engine.models.hy4_flash import prefill_fp8 as PF8
+            return PF8.combine_linear_fp8(yd, idx, wts, w)
         if self._can_slab_fused(M, K, w):
             from tools import exl3_rows as R
             R.bind(w)
@@ -2560,7 +2591,13 @@ class Hy4FlashEngine(Hy4FlashRef):
                 from tools import fn_prefill_kernels as PK
                 ids = idx.to(torch.int32).contiguous()
                 zc = z.contiguous()
-                if self.opt_prefill_moe and NV.available(zc.device):
+                if self.prefill_fp8 and self.opt_prefill_moe and NV.available(zc.device):
+                    from engine.models.hy4_flash import prefill_fp8 as PF8
+                    if PF8.available(zc.device):
+                        yd = PF8.moe_grouped_hy4_fp8(zc, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+                    else:
+                        yd = NV.moe_grouped_hy4(zc, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+                elif self.opt_prefill_moe and NV.available(zc.device):
                     yd = NV.moe_grouped_hy4(zc, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
                 elif NV.available(zc.device):
                     yd = NV.moe_grouped_clamp(zc, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
@@ -2599,7 +2636,13 @@ class Hy4FlashEngine(Hy4FlashRef):
         ids = torch.cat([q[0].to(torch.int32) for q in parts]).contiguous()
         cat_z = torch.cat([q[2] for q in parts]).contiguous()
         parts = [(q[0], q[1], q[3]) for q in parts]
-        if self.opt_prefill_moe and NV.available(cat_z.device):
+        if self.prefill_fp8 and self.opt_prefill_moe and NV.available(cat_z.device):
+            from engine.models.hy4_flash import prefill_fp8 as PF8
+            if PF8.available(cat_z.device):
+                yd = PF8.moe_grouped_hy4_fp8(cat_z, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+            else:
+                yd = NV.moe_grouped_hy4(cat_z, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+        elif self.opt_prefill_moe and NV.available(cat_z.device):
             yd = NV.moe_grouped_hy4(cat_z, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
         elif NV.available(cat_z.device):
             yd = NV.moe_grouped_clamp(cat_z, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
@@ -2906,8 +2949,8 @@ class Hy4FlashEngine(Hy4FlashRef):
             cos, sin = self.rope(self._pos3_at(st, slots.cpu()), kind)
             qr = rotate(q[..., a.nope:], cos[:, None], sin[:, None])
             lat = torch.cat((self._norm_v2(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight")), rotate(ckv[:, R:], cos, sin)), dim=-1)
-        qa = self._heads_mm(q[..., :a.nope], self.wk[li], True)
         if kind == SPARSE:
+            qa = self._heads_mm(q[..., :a.nope], self.wk[li], True)
             st.lat[li][slots] = lat
             # the host's first position only on the fast pass (the pass before keeps its own signature's calls)
             hk = {"L0": L0} if fast else {}
@@ -2921,16 +2964,32 @@ class Hy4FlashEngine(Hy4FlashRef):
                 pq = sel[-1, :NS].long() if lst else self.ar(NS)
                 st.pick_q[pi].copy_(pq)
                 st.pick_ok[pi].copy_(pq <= L - 1)
+            out = self._heads_mm(mix, self.wv[li], True)
         else:
             # the ring's Wn - 1 rows before the chunk (by position; those before row 0 are never read), then the chunk's
             before = torch.arange(L0 - Wn + 1, L0, device=dev)
             buf = torch.cat((st.win[li][before % Wn], lat))
-            i = torch.arange(T, device=dev)
-            n = (slots + 1).clamp(max=Wn)
-            ctl = torch.stack((i + (Wn - 1 - slots).clamp(min=0), n, torch.zeros_like(n)), dim=1).to(torch.int32).contiguous()
-            mix = self._mla(qa, qr, buf, ctl, torch.zeros(T, 1, dtype=torch.int32, device=dev), li, L0, Wn)
+            if (self.prefill_fp8 and self.fused and T >= 512 and self.dtype == torch.bfloat16
+                    and a.nope in (128, 192) and a.rope == 64 and a.v in (128, 256) and a.heads % 4 == 0):
+                from engine.models.hy4_flash import prefill_fp8 as PF8
+                if PF8.HAVE_TRITON:
+                    out = PF8.swa_unabs_prefill(q[..., :a.nope], qr, buf, self.wk[li], self.wv[li],
+                                                self.sinks[li], L0, Wn, a.qk ** -0.5)
+                else:
+                    qa = self._heads_mm(q[..., :a.nope], self.wk[li], True)
+                    i = torch.arange(T, device=dev)
+                    n = (slots + 1).clamp(max=Wn)
+                    ctl = torch.stack((i + (Wn - 1 - slots).clamp(min=0), n, torch.zeros_like(n)), dim=1).to(torch.int32).contiguous()
+                    mix = self._mla(qa, qr, buf, ctl, torch.zeros(T, 1, dtype=torch.int32, device=dev), li, L0, Wn)
+                    out = self._heads_mm(mix, self.wv[li], True)
+            else:
+                qa = self._heads_mm(q[..., :a.nope], self.wk[li], True)
+                i = torch.arange(T, device=dev)
+                n = (slots + 1).clamp(max=Wn)
+                ctl = torch.stack((i + (Wn - 1 - slots).clamp(min=0), n, torch.zeros_like(n)), dim=1).to(torch.int32).contiguous()
+                mix = self._mla(qa, qr, buf, ctl, torch.zeros(T, 1, dtype=torch.int32, device=dev), li, L0, Wn)
+                out = self._heads_mm(mix, self.wv[li], True)
             st.win[li][slots[-Wn:] % Wn] = lat[-Wn:]
-        out = self._heads_mm(mix, self.wv[li], True)
         if fast:
             yo = self._mul_sigmoid_lin_prompt(out.reshape(T, a.heads * a.v), gate, self.w(p_ + "o_proj.weight"))
         else:
