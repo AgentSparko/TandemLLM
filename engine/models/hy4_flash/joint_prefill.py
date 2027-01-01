@@ -67,9 +67,10 @@ def _copy_chunk_state(src_st, dst_st, L0: int, L1: int, rr: int) -> None:
 
 
 @torch.no_grad()
-def prefill_joint(fn, jobs: list) -> list:
+def prefill_joint(fn, jobs: list, ensures: list | None = None) -> list:
     """jobs [(tokens [T], state)], each `ok`, on distinct states -> [(logits fp32 [1, vocab], head inputs [T_last, H])]
-    in order, every state left bit-equal to `fn.prefill(tokens, state)`."""
+    in order, every state left bit-equal to `fn.prefill(tokens, state)`.
+    Optional `ensures` `[callable(end_rows)]` commits KV pages wave-by-wave before each chunk writes them."""
     from engine.models.hy4_flash import engine as E
     assert len({id(st) for _, st in jobs}) == len(jobs), "a state twice in one joint prefill"
     if not jobs:
@@ -88,6 +89,9 @@ def prefill_joint(fn, jobs: list) -> list:
         active = [i for i in range(n_jobs) if offs[i] < int(toks_cpu[i].numel())]
         slices = {i: toks_cpu[i][offs[i]:offs[i] + chunk] for i in active}
         is_last = {i: (offs[i] + int(slices[i].numel()) >= int(toks_cpu[i].numel())) for i in active}
+        if ensures is not None:
+            for i in active:
+                ensures[i](int(sts[i].length) + int(slices[i].numel()))
 
         # Deduplicate identical prefix chunks among jobs sharing an identical prefix from 0
         leaders: list[int] = []
@@ -107,9 +111,11 @@ def prefill_joint(fn, jobs: list) -> list:
             leaders.append(i)
 
         # Record L0 before running this wave so followers copy exact [L0, L1)
+        from engine.models.hy4_flash import layer_major as LM
+        wave_cap = LM.rows_now(chunk, RUN_ROWS) if len(leaders) > 1 else RUN_ROWS
         l0_map = {i: int(sts[i].length) for i in leaders}
         wave_res: dict[int, tuple] = {}
-        for run in runs([int(slices[i].numel()) for i in leaders], RUN_ROWS):
+        for run in runs([int(slices[i].numel()) for i in leaders], wave_cap):
             run_ids = [leaders[k] for k in run]
             if len(run_ids) == 1:
                 i = run_ids[0]

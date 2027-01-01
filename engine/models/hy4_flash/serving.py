@@ -364,7 +364,9 @@ class Hy4FlashServing:
         self._settle_chain()
         self._at(int(starts[0]))
         C = len(toks)
-        self._ensure(int(starts[-1]) + int(toks[-1].numel()) + BLOCK)
+        end_rows = int(starts[-1]) + int(toks[-1].numel())
+        if end_rows > st.cap:
+            raise ValueError(f"the state holds {st.length} of {st.cap} rows: no room for {end_rows - st.length} more")
         idx = {k: i for i, k in enumerate(self.state.sections())}
         hs: list = [None] * C
         picks: list = [None] * C
@@ -393,6 +395,8 @@ class Hy4FlashServing:
         cap = LM.rows_now(PREFILL_CHUNK, LM.ROWS)
         wins = LM.groups([int(t.numel()) for t in toks], cap)
         for g in wins:
+            # Commit KV pages per window (~138 MiB/8k window) instead of a multi-GiB upfront burst at 168k-256k
+            self._ensure(int(starts[g[-1]]) + int(toks[g[-1]].numel()) + BLOCK)
             if len(g) == 1:
                 lg = fn.prefill(toks[g[0]].view(-1), st)
                 hs[g[0]] = st.prompt_hidden
@@ -454,7 +458,10 @@ class Hy4FlashServing:
         ids = ids.view(-1)
         self._at(start)
         T = ids.numel()
-        self._ensure(start + T + BLOCK)
+        if start + T > self.st.cap:
+            raise ValueError(f"the state holds {self.st.length} of {self.st.cap} rows: no room for {start + T - self.st.length} more")
+        if T <= PREFILL_CHUNK:
+            self._ensure(start + T + BLOCK)
         self.graph_set.used()
         if T == 1 and start > 0 and not prompt:
             n0 = len(self.graphs) if self.graphs is not None else 0
@@ -465,7 +472,8 @@ class Hy4FlashServing:
             self._last = n.view(1, -1).clone()
             self.stats["decode_steps"] += 1
             return lg.view(1, 1, -1)
-        lg = self.fn.prefill(ids, self.st)
+        ensure_fn = (lambda end_r: self._ensure(int(end_r) + BLOCK)) if T > PREFILL_CHUNK else None
+        lg = self.fn.prefill(ids, self.st, ensure=ensure_fn)
         self._hidden = self.st.prompt_hidden.unsqueeze(0)
         self._last = self.st.prompt_hidden[-1:]
         self.stats["prefill_rows"] += T
@@ -589,12 +597,16 @@ class Hy4FlashServing:
     @torch.no_grad()
     def prefill_joint_prepare(self, T: int, start: int) -> None:
         """This slot's own steps before it joins a burst's joint pass, `forward`'s first ones in its order: no pending
-        pre-commit, its open chain committed, the state at `start`, the pages of its rows (`_ensure`). The server runs it
+        pre-commit, its open chain committed, the state at `start`, the first chunk's pages (`_ensure`; remaining waves
+        commit per chunk inside `prefill_joint` to avoid multi-GiB upfront bursts on unified memory). The server runs it
         on the member's own thread, so what fails here fails this member alone; again on a prepared slot: no work."""
         self._pre_committed = None
         self._settle_chain()
         self._at(start)
-        self._ensure(int(start) + int(T) + BLOCK)
+        end_rows = int(start) + int(T)
+        if end_rows > self.st.cap:
+            raise ValueError(f"the state holds {self.st.length} of {self.st.cap} rows: no room for {end_rows - self.st.length} more")
+        self._ensure(int(start) + min(int(T), PREFILL_CHUNK) + BLOCK)
         self.graph_set.used()
 
     @staticmethod
@@ -607,11 +619,12 @@ class Hy4FlashServing:
         from engine.models.hy4_flash import joint_prefill as JP
         fn = items[0][0].fn
         assert all(s.fn is fn for s, _, _ in items), "a joint prefill over one engine's slots"
-        jobs = []
+        jobs, ensures = [], []
         for s, toks, start in items:
             s.prefill_joint_prepare(int(toks.numel()), int(start))
             jobs.append((toks.view(-1), s.st))
-        outs = JP.prefill_joint(fn, jobs)
+            ensures.append(lambda rows, _s=s: _s._ensure(int(rows) + BLOCK))
+        outs = JP.prefill_joint(fn, jobs, ensures=ensures)
         res = []
         for (s, toks, _), (lg, hidden) in zip(items, outs):
             s._hidden = hidden.unsqueeze(0)

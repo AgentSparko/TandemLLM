@@ -2354,9 +2354,10 @@ class Hy4FlashEngine(Hy4FlashRef):
 
     # ------------------------------------------------------------------------- prefill
     @torch.no_grad()
-    def prefill(self, tokens: torch.Tensor, st: Hy4EngState, head: str = "last") -> torch.Tensor | None:
+    def prefill(self, tokens: torch.Tensor, st: Hy4EngState, head: str = "last", ensure=None) -> torch.Tensor | None:
         """A prompt appended in chunks of PREFILL_CHUNK. Logits of the last row [1, vocab] (`head` "last"),
-        of every row ("all"), or none; `prompt_hidden` keeps the last chunk's head inputs."""
+        of every row ("all"), or none; `prompt_hidden` keeps the last chunk's head inputs. Optional `ensure(end_rows)`
+        commits paged KV rows chunk-by-chunk before each chunk writes them."""
         tokens = tokens.reshape(-1).to(torch.int64).cpu()
         out = []
         total = int(tokens.shape[0])
@@ -2365,6 +2366,8 @@ class Hy4FlashEngine(Hy4FlashRef):
         n_gram = self.cfg.engram_max_ngram_size
         for i in range(0, total, PREFILL_CHUNK):
             chunk = tokens[i:i + PREFILL_CHUNK]
+            if ensure is not None:
+                ensure(st.length + int(chunk.shape[0]))
             next_grams = None
             if self.prefill_v2 and self.hashes and i + PREFILL_CHUNK < total:
                 nxt = tokens[i + PREFILL_CHUNK:i + 2 * PREFILL_CHUNK]

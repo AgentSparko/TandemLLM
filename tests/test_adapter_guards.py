@@ -269,7 +269,11 @@ GOLDEN_FP4 = {
     # (block_size=8, 7 drafted tokens, fuse012, sample_from_anchor, low-rank rank-128 logit_correction, Q=7 split-K
     # Flash-MLA + packed kv_b_proj vdense_xh), Hy4Pack.open header-length variable shadow fix, 2-mode chat_template
     # reasoning_effort detection, and hy41-3.56 profile/price resolution (Hy4-flash & DFly2-B6 paths bit-identical)
-    "hy_v4_flash": "19457b6da99c1fa7f84ab0446ef73e83f27eb1b2392204b1d56f08019bb25ba5",
+    # Hy4.1-flash V2 adoption (hy41-3.65 / hy41-4.18 H8): mixed-rate (35/4/5) SM121a MoE kernels, aligned K=6/K=8
+    # EXL3 dequant + V2 dense splits + calibrated GB10 prices, unified MemAvailable + bounded graph caches +
+    # fadvise load + per-chunk/wave KV commits + 256k multi-chunk shared-prefix joint prefill, and opt-in HY4_PF_FP8
+    # (default 0: bit-identical)
+    "hy_v4_flash": "7afb0c016f32e32a8965c2f9fdbf80819996e9f44ca590f5ffbd412988bc88dd",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
