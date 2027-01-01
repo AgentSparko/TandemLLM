@@ -9,7 +9,7 @@ Mistral's NemoChonk-Nano-95B-A7B is a 100.2B multimodal mixture-of-experts model
 | backbone | 40 hybrid decoder layers on 3-stream wide residuals (`ResidualWide`) |
 | mixers | 32 Gated Delta-Product (GDP-3 rank-3 Householder) linear-attention layers + 8 sparse MQA layers with DSA top-2,048 indexer and FP8 group-128 KV cache |
 | MLP | 4 dense non-gated clamped-ReLU2 layers + 28 dual-input shortcut latent MoE layers (512 routed experts, top-10 active, plus 1 shared dense expert) + 8 mixer-only layers |
-| state a token | 4,224 bytes (FP8 group-128 KV + DSA indexer keys across the 8 sparse MQA layers); GDP-3 linear state is constant per lane |
+| state a token | 5,280 bytes (4,224 B FP8 group-128 KV + 1,056 B DSA indexer keys across the 8 sparse MQA layers); GDP-3 linear state is constant per lane |
 | context | 1,048,576 tokens (1M) in the checkpoint; shipped DGX Spark profiles default to the full 1,048,576-token window across 8 lanes with `QSE_KV_POOL=on` |
 | speculation | native 1-layer sequential MTP head paired with a 49,152-vocabulary NVFP4 draft head and lookup drafter (`W=3` solo, `W=2` at 2 to 8 lanes) |
 | tool calling | `bracket_args` (`[TOOL_CALLS]{fn}([CALL_ID]{id})?[ARGS]{json}`), supporting single, parallel, and streaming calls |
@@ -25,7 +25,7 @@ keep their K/V rows; `NEMOCHONK_DSA_KV` picks how the DSA indexer keeps its own 
 | knob | value | bytes a token (8 layers) | what |
 |-|-|-|-|
 | `NEMOCHONK_SMQA_KV` | `fp8` (default) | 4,224 | FP8 E4M3 per 128-group with fp32 scales |
-| | `bf16` | 8,448 | exact; the draft head's format |
+| | `bf16` | 8,192 | exact; the draft head's format |
 | | `phase2` | 1,056 | PhaseAttn-style: carrier subtraction, water-filling weights, randomized Hadamard, 2-bit 4-D Gaussian codebook, one fp16 scale a row |
 | | `phase15` | 800 | the same with a 1.5-bit codebook |
 | `NEMOCHONK_SMQA_KV_GAIN` | unset (default) | 0 | multiplies the logits on packed rows by 1 / the codebook's shrinkage (1.1099 for `phase2`, 1.2291 for `phase15`); unset means `auto` for `phase2` and `phase15` and off for the others; `auto`, `off` or a number |
@@ -135,6 +135,6 @@ Hessian-calibrated per-layer output NMSE across all 28 MoE layers shows eight la
 
 ## Known limits
 
-- Shipped profiles enable the checkpoint's full 1,048,576-token (1M) window across 8 pooled lanes (`4,224 B/tok`, `4.125 GiB` per full 1M lane); needle recall checks pass at 64k across all three tiers and past 210k live, while full 1M-token prompts remain untested.
+- Shipped profiles enable the checkpoint's full 1,048,576-token (1M) window across 8 pooled lanes (`5,280 B/tok`, `5.156 GiB` per full 1M lane); needle recall checks pass at 64k across all three tiers and past 210k live, while full 1M-token prompts remain untested.
 - Structured JSON-schema output (`structured`) remains `false` on the model card until full live constrained-output verification completes.
 - Standard `tools/parallel_card.py` (`card-v1`) JSON logs and a full 69-scenario `tool-eval-bench` run are not populated yet; the tables above and `models/nemochonk-nano-95b-a7b/model.yaml` record the live HTTP measurements.

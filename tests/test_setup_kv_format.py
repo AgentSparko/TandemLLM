@@ -20,7 +20,7 @@ from server.setup import apply as apply_mod  # noqa: E402
 from server.setup import estimate, registry  # noqa: E402
 
 MID = "nemochonk-nano-95b-a7b"
-BYTES = {"fp8": 5280, "bf16": 5152, "phase2": 2112, "phase15": 1856, "phase2-idx": 1456, "phase15-idx": 1200}
+BYTES = {"fp8": 5280, "bf16": 9248, "phase2": 2112, "phase15": 1856, "phase2-idx": 1456, "phase15-idx": 1200}
 ENV = {"fp8": ("fp8", "fp8"), "bf16": ("bf16", "fp8"), "phase2": ("phase2", "fp8"),
        "phase15": ("phase15", "fp8"), "phase2-idx": ("phase2", "phase3"), "phase15-idx": ("phase15", "phase3")}
 SMQA, DSA = "TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "TANDEM_ENGINE_NEMOCHONK_DSA_KV"
@@ -58,7 +58,7 @@ def test_the_field_is_a_method_with_the_six_options(m):
     assert f["type"] == "enum" and f["knob"] is None and f["default"] == f["recommended"] == "fp8"
     assert [o["value"] for o in f["options"]] == list(BYTES)
     assert all(o["kv_bytes_per_token"] == BYTES[o["value"]] for o in f["options"])
-    assert all("smaller" in o["label"] or o["value"] == "fp8" for o in f["options"]), "the label says what it costs"
+    assert all("smaller" in o["label"] or "larger" in o["label"] or o["value"] == "fp8" for o in f["options"]), "the label says what it costs"
     assert "other models and quantisations will differ" in f["what"]
     methods = next(s for s in registry.wizard_fields(m) if s["id"] == "methods")
     assert methods["fields"][0] == {"field": "kv_format", "label": "KV cache format", "type": "enum",
@@ -89,7 +89,7 @@ def test_every_option_sets_its_bytes_and_its_knobs(m, fmt):
     assert estimate.estimate(m, s)["kv_bytes_per_token"] == BYTES[fmt]
     out = apply_mod.overlay_values(m, s)
     assert (out[SMQA], out[DSA]) == ENV[fmt]
-    assert set(ENV[fmt]) <= {v for v in out.values()} or True          # the values are plain strings
+    assert all(isinstance(v, str) for v in out.values())
     assert all(apply_mod._value_ok(v) for v in out.values())
 
 
@@ -123,6 +123,7 @@ def test_an_option_can_be_limited_to_weight_profiles():
     ("a bad env key", lambda f, d: f["options"][1]["env"].update({"lower": "x"}), "env.lower"),
     ("a bad env value", lambda f, d: f["options"][1]["env"].update({SMQA: "a b"}), f"env.{SMQA}"),
     ("an unknown profile", lambda f, d: f["options"][1].update({"profiles": ["nope"]}), "profiles"),
+    ("an empty profile list", lambda f, d: f["options"][1].update({"profiles": []}), "profiles"),
     ("a restricted default", lambda f, d: f["options"][0].update({"profiles": [d["profiles"][0]["id"]]}),
      "options[0].profiles"),
     ("a knob of its own", lambda f, d: f.update({"knob": "QSE_SOMETHING"}), "kv_bytes_per_token"),
@@ -141,3 +142,33 @@ def test_the_keys_the_field_writes_are_registered(m):
 
 def test_the_shipped_field_is_not_mutated_by_the_tests():
     assert copy.deepcopy(raw_model()) == raw_model()
+
+
+def test_default_fp8_omits_unset_kv_format_keys_in_overlay(m, monkeypatch):
+    monkeypatch.setattr(apply_mod, "resolve_env", lambda keys, **kw: {})
+    monkeypatch.setattr(apply_mod, "carried_values", lambda path=None: {})
+    text_fp8 = apply_mod.render_overlay(m, sel(m, "fp8"))
+    assert SMQA not in text_fp8 and DSA not in text_fp8
+    text_p2 = apply_mod.render_overlay(m, sel(m, "phase2"))
+    assert f"{SMQA}='phase2'" in text_p2 and DSA not in text_p2
+    text_p2i = apply_mod.render_overlay(m, sel(m, "phase2-idx"))
+    assert f"{SMQA}='phase2'" in text_p2i and f"{DSA}='phase3'" in text_p2i
+
+
+def test_current_selection_reads_back_kv_format(m, monkeypatch):
+    monkeypatch.setattr(apply_mod.device_mod, "active_profile", lambda: m["profiles"][0]["id"])
+    monkeypatch.setattr(apply_mod, "resolve_env", lambda keys, **kw: {})
+    assert apply_mod.current_selection(m)["selection"]["methods"]["kv_format"] == "fp8"
+    monkeypatch.setattr(apply_mod, "resolve_env", lambda keys, **kw: {SMQA: "phase2"})
+    assert apply_mod.current_selection(m)["selection"]["methods"]["kv_format"] == "phase2"
+    monkeypatch.setattr(apply_mod, "resolve_env", lambda keys, **kw: {SMQA: "phase15", DSA: "phase3"})
+    assert apply_mod.current_selection(m)["selection"]["methods"]["kv_format"] == "phase15-idx"
+    monkeypatch.setattr(apply_mod, "resolve_env", lambda keys, **kw: {SMQA: "unknown"})
+    cur = apply_mod.current_selection(m)
+    assert cur["selection"]["methods"]["kv_format"] == "fp8"
+    assert any(u["field"] == "methods.kv_format" for u in cur["unmatched"])
+
+
+if __name__ == "__main__":
+    from scriptmode import run_pytest
+    run_pytest(__file__)

@@ -225,7 +225,7 @@ _FIELD = _obj({"id": _ID, "label": _STR, "what": _STR, "type": {"enum": list(FIE
                    # (every profile, without `profiles`); checked in _cross
                    "kv_bytes_per_token": {"type": "integer", "minimum": 1},
                    "env": {"type": "object"},
-                   "profiles": _IDS}, required=("value", "label"))},
+                   "profiles": {**_IDS, "minItems": 1}}, required=("value", "label"))},
                "min": _NUM, "max": _NUM, "pattern": _STR,
                "default": {"type": ["string", "number", "boolean"]},
                "recommended": {"type": ["string", "number", "boolean"]},
@@ -575,6 +575,7 @@ def _cross(m: dict, root: str) -> list[str]:
     for k, v in (p.get("fixed") or {}).items():
         if not re.match(ENV_KEY, k) or not isinstance(v, str) or not re.fullmatch(SAFE_VALUE, v):
             errs.append(f"$.parallelism.fixed.{k}: a serve.env key and a plain string value")
+    kv_format_fields = 0
     for group in ("methods", "advanced"):
         for i, f in enumerate(m[group]):
             if f["type"] == "enum" and not f.get("options"):
@@ -592,7 +593,10 @@ def _cross(m: dict, root: str) -> list[str]:
             opts = f.get("options") or []
             if not any("kv_bytes_per_token" in o or "env" in o or "profiles" in o for o in opts):
                 continue
+            kv_format_fields += 1
             at = f"$.{group}[{i}]"
+            if kv_format_fields > 1:
+                errs.append(f"{at}: at most one KV-format field per model")
             if f["type"] != "enum" or f["knob"] is not None:
                 errs.append(f"{at}: kv_bytes_per_token / env / profiles belong to an enum field with no knob")
             profs = {p["id"] for p in m["profiles"]}
@@ -603,6 +607,8 @@ def _cross(m: dict, root: str) -> list[str]:
                 for k, v in (o.get("env") or {}).items():
                     if not re.match(ENV_KEY, k) or not isinstance(v, str) or not re.fullmatch(SAFE_VALUE, v):
                         errs.append(f"{oat}.env.{k}: a serve.env key and a plain string value")
+                if "profiles" in o and not o["profiles"]:
+                    errs.append(f"{oat}.profiles: at least one profile (or omit profiles for all)")
                 for pid in o.get("profiles") or []:
                     if pid not in profs:
                         errs.append(f"{oat}.profiles: no profile {pid!r}")

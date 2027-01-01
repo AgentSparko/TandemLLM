@@ -202,7 +202,7 @@ def render_overlay(m: dict, sel: dict, when: str | None = None) -> str:
              "# reads it after the weight profile, so it never sets the weights."]
     # always quoted: single quotes, or double quotes around the one expansion it keeps (${HOME});
     # _value_ok refuses quotes, backslashes, backticks and every other $ in a value
-    for key, v in _without_unset_defaults(overlay_values(m, sel), sel["profile"]).items():
+    for key, v in _without_unset_defaults(overlay_values(m, sel), sel["profile"], m).items():
         lines.append(f'{key}="{v}"' if "${HOME}" in v else f"{key}='{v}'")
     kept = carried_values()
     if kept:
@@ -269,15 +269,38 @@ def carried_values(path: str | None = None) -> dict:
     return out
 
 
-def _without_unset_defaults(values: dict, profile: str | None = None) -> dict:
+def _default_kv_format_env(m: dict | None) -> dict[str, str]:
+    """serve.env values of the model's default KV-format option, if any."""
+    if not m:
+        return {}
+    for group in ("methods", "advanced"):
+        for f in m.get(group) or ():
+            opts = f.get("options") or []
+            if f.get("type") != "enum" or not any("kv_bytes_per_token" in o for o in opts):
+                continue
+            default_opt = next((o for o in opts if o["value"] == f["default"]), None)
+            return dict((default_opt or {}).get("env") or {})
+    return {}
+
+
+def _without_unset_defaults(values: dict, profile: str | None = None, m: dict | None = None) -> dict:
     """`values` less every key ops/serve.env alone leaves unset whose value is what the engine
     runs with then anyway (`_unset_default`): the engine's environment stays as it was. The disk
-    tier's and the spill's fingerprint counts every QWEN38_* variable that is set, so writing the
-    lookup store's default folder into the overlay of a box that never set it swept that profile's
-    saved heads and parked chats at the switch."""
+    tier's and the spill's fingerprint counts every QWEN38_* / TANDEM_ENGINE_* variable that is set,
+    so writing a default value into the overlay of a box that never set it would sweep saved
+    prefixes and parked chats at the switch."""
     base = resolve_env(list(values), profile=profile, overlay=os.devnull)
-    return {k: v for k, v in values.items()
-            if k in base or _unset_default(k) is None or _expand(v) != _unset_default(k)}
+    kv_def = _default_kv_format_env(m)
+    out = {}
+    for k, v in values.items():
+        if k in base:
+            out[k] = v
+            continue
+        unset = _unset_default(k)
+        if unset is not None and (_expand(v) == unset or (unset == "" and kv_def.get(k) == v)):
+            continue
+        out[k] = v
+    return out
 
 
 def hook_present(ops: str | None = None) -> bool:
@@ -396,6 +419,20 @@ def current_selection(m: dict) -> dict:
     for group in ("methods", "advanced"):
         vals = {}
         for f in m[group]:
+            opts = f.get("options") or []
+            if f["knob"] is None and any("env" in o for o in opts):
+                default_opt = next((o for o in opts if o["value"] == f["default"]), None)
+                def_env = (default_opt or {}).get("env") or {}
+                all_keys = sorted({k for o in opts for k in (o.get("env") or {})})
+                eff = {k: (env[k] if env.get(k) else def_env.get(k, "")) for k in all_keys}
+                matches = [o["value"] for o in opts
+                           if all(eff.get(k) == v for k, v in (o.get("env") or {}).items())]
+                if len(matches) == 1:
+                    vals[f["id"]] = matches[0]
+                elif any(env.get(k) for k in all_keys):
+                    unmatched.append({"field": f"{group}.{f['id']}",
+                                      "value": {k: env.get(k) for k in all_keys}})
+                continue
             if not f["knob"] or f["knob"] not in env:
                 continue
             raw = env[f["knob"]]
@@ -575,7 +612,7 @@ def plan(m: dict, sel: dict, *, setup_mode: bool, password_set: bool,
                         f"(about {download_gb:g} GB: {', '.join(what)})")
     if new_port != old_port:
         commands.append(f"bash ops/stop.sh 120   (the engine on port {old_port})")
-    written = len(_without_unset_defaults(overlay_values(m, sel), sel["profile"]))
+    written = len(_without_unset_defaults(overlay_values(m, sel), sel["profile"], m))
     commands.append(f"write run/setup.env ({written} keys; the old one kept as a .bak)")
     if sel["advanced"].get("admin_password") == "generate":
         commands.append("bash ops/make-secrets.sh --admin")
@@ -1215,7 +1252,7 @@ class Runner:
             # the old engine is stopped already: the rollback starts it again
             self._fail("write_config", f"{exc}")
             return self._rollback(m, spec, backup, prev, old_port, new_port)
-        self.step("write_config", "done", f"run/setup.env, {len(_without_unset_defaults(overlay_values(m, sel), sel['profile']))} keys"
+        self.step("write_config", "done", f"run/setup.env, {len(_without_unset_defaults(overlay_values(m, sel), sel['profile'], m))} keys"
                                           + (f"; the old one is {os.path.basename(backup)}"
                                              if backup else ""))
         # switch
