@@ -56,6 +56,8 @@ ROWS_TILE = 32
 #: SPD-349 / SPD-365 / SPD-376: the joint row pass's padded row counts (finer buckets cut 2-3 slot padding waste)
 JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 30, 32, 36, 40, 42, 48, 64)
 JOINT_LANES = 8
+#: SPD-349: max joint verify graphs kept before whole-pool flush (SPD-223)
+JOINT_GRAPHS_MAX = 256
 #: SPD-349: sparse indexer group-key buckets (multiples of BJ=64); a pass scores only groups 0..gcap-1
 GCAP_BUCKETS = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
 #: rows a prompt chunk takes (the caches' anchor grid)
@@ -242,6 +244,41 @@ def _paths(parents: list[int]) -> tuple[list[int], list[list[int]]]:
     return depth, paths
 
 
+class _Hy4JointGC:
+    """Adapter exposing Hy4's joint verify + packed DFly graph pools to server `_kv_reclaim_graphs` (`_joint_holder`)."""
+
+    def __init__(self, fn: "Hy4FlashEngine"):
+        from engine.models.graph_set import GraphSet
+        self.fn = fn
+        self.graph_set = GraphSet()
+
+    def used(self) -> None:
+        self.graph_set.used()
+        self.graph_set.holding = bool(self.graphs)
+
+    @property
+    def graphs(self) -> dict:
+        out = {}
+        jp = self.fn._jp
+        if jp is not None:
+            for k, g in jp["graphs"].items():
+                out[("jp", k)] = g
+        pg = self.fn.__dict__.get("_pack_graphs")
+        if pg is not None:
+            for k, g in pg["graphs"].items():
+                out[("pg", k)] = g
+        return out
+
+    def drop(self) -> int:
+        from engine.models.hy4_flash.dfly import DFlyHead
+        n = self.fn.drop_joint_graphs() + DFlyHead.drop_pack_graphs(self.fn)
+        self.graph_set.holding = False
+        self.graph_set.dropped = True
+        self.graph_set.stats["drops"] += 1
+        self.graph_set.stats["graphs_dropped"] += n
+        return n
+
+
 class Hy4FlashEngine(Hy4FlashRef):
     """`W` as the reference's, with two additions the loader makes: `layers.N.self_attn.kv_b_proj.weight`
     is a plain tensor (the absorbed halves are read from it), and on a device the routed experts may be
@@ -305,6 +342,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         self.pack_graph = True
         self.joint_capture_ok = True
         self._jp = None
+        self._joint_gc = _Hy4JointGC(self)
         #: HY4_ROW_TORCH (debugging): the row pass's sums in plain torch, one item a call, instead of the kernel
         self.row_torch = False
         #: the prompt's routed experts on the grouped kernels (serving sets it from HY4_PREFILL_GROUPED)
@@ -1916,7 +1954,7 @@ class Hy4FlashEngine(Hy4FlashRef):
               "pick_q": torch.zeros(max(nP, 1), R, cfg.index_topk, dtype=torch.int64, device=dev),
               "pick_ok": torch.zeros(max(nP, 1), R, cfg.index_topk, dtype=torch.bool, device=dev),
               "graphs": {}, "pool": None, "stream": None, "ev": torch.cuda.Event(),
-              "stats": {"passes": 0, "replays": 0, "captures": 0, "capture_ms": 0.0, "eager": 0}}
+              "stats": {"passes": 0, "replays": 0, "captures": 0, "capture_ms": 0.0, "eager": 0, "flushes": 0}}
         jp["ctl"] = jp["i_d"][:R * CJ].view(R, CJ)
         jp["ptr"] = jp["i_d"][R * CJ:].view(4, B)
         self._jp = jp
@@ -2223,11 +2261,14 @@ class Hy4FlashEngine(Hy4FlashRef):
         if jp is None:
             return 0
         n = len(jp["graphs"])
+        if n and torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
         for g in jp["graphs"].values():
             g.reset()
         jp["graphs"].clear()
         jp["pool"] = None
         if n:
+            jp["stats"]["flushes"] = jp["stats"].get("flushes", 0) + 1
             from engine import capture_lock
             capture_lock.graphs_reset()
         return n
@@ -2247,11 +2288,14 @@ class Hy4FlashEngine(Hy4FlashRef):
         key = (Rp, gcap)
         g = jp["graphs"].get(key) if self.joint_graph else None
         if g is None and self.joint_graph and self.joint_capture_ok:
+            if len(jp["graphs"]) >= JOINT_GRAPHS_MAX:
+                self.drop_joint_graphs()
             t0 = _time.perf_counter()
             g = jp["graphs"][key] = self._capture_multi(Rp, select, st0, gcap)
             jp["stats"]["captures"] += 1
             jp["stats"]["capture_ms"] += 1e3 * (_time.perf_counter() - t0)
         if g is not None:
+            self._joint_gc.used()
             g.replay()
             jp["stats"]["replays"] += 1
         else:

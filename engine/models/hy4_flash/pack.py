@@ -301,7 +301,18 @@ class Hy4Pack:
         return out.to(device) if device is not None else out
 
     def close(self) -> None:
+        files = list(self._maps.keys())
         self._maps.clear()
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            for fp in files:
+                try:
+                    fd = os.open(fp, os.O_RDONLY)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
 
     def exl3(self, base: str, device=None, out_fp32: bool = False):
         from tools.exl3_linear import EXL3Block, unpack_signs

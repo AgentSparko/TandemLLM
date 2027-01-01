@@ -10501,15 +10501,18 @@ class Handler(BaseHTTPRequestHandler):
             pages = getattr(getattr(eng, "kv", None), "pages", None)
             if pages is not None:
                 # the served prompt carries the router's notes and the anchors' replay beyond the
-                # client's tokens: PLAN_MARGIN rows of room for them
+                # client's tokens: PLAN_MARGIN rows of room for them (0 when conductor notes are off)
                 grow = int(max_new)
                 if KV_RECOMPUTE and KV_ADMIT_ROWS > 0:
                     grow = min(grow, KV_ADMIT_ROWS)
-                kv_rows = min(int(eng.kv.max_len), kv_n + grow + PLAN_MARGIN + SIDE_MARGIN)
+                plan_margin = (PLAN_MARGIN
+                               if bool((getattr(getattr(eng, "caps", None), "conductor", None) or {}).get("notes", True))
+                               else 0)
+                kv_rows = min(int(eng.kv.max_len), kv_n + grow + plan_margin + SIDE_MARGIN)
                 owner = pages.owner
                 # SRV-797: the pages its prefill commits (the prompt and the router's notes), under the pool's floor
                 # while it runs; the rest come after it, under the decode floor (`Admission.check`)
-                kv_prompt_rows = min(int(eng.kv.max_len), kv_n + PLAN_MARGIN + SIDE_MARGIN)
+                kv_prompt_rows = min(int(eng.kv.max_len), kv_n + plan_margin + SIDE_MARGIN)
 
         extra_pf = max(0, int(extra_prefill))
 

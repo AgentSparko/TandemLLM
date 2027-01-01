@@ -30,7 +30,7 @@ from engine.models.hy4_flash.ref import rotate
 
 P = "dfly_layers."
 #: SPD-349: packed-round graphs kept (all flushed together with a fresh pool past this, SPD-223)
-PACK_GRAPHS_MAX = 48
+PACK_GRAPHS_MAX = 128
 
 
 class DFlyHead:
@@ -509,9 +509,32 @@ class DFlyHead:
             pg["stats"]["captures"] += 1
             heads[0].captures += 1
             pg["graphs"][key] = g
+        jgc = getattr(fn, "_joint_gc", None)
+        if jgc is not None:
+            jgc.used()
         g.replay()
         pg["stats"]["replays"] += 1
         return True
+
+    @staticmethod
+    def drop_pack_graphs(fn) -> int:
+        """Reset every packed DFly CUDA graph of `fn` together (SPD-223 whole-pool flush)."""
+        pg = fn.__dict__.get("_pack_graphs")
+        if pg is None:
+            return 0
+        n = len(pg["graphs"])
+        if n and torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
+        for old in pg["graphs"].values():
+            old.reset()
+        pg["graphs"].clear()
+        pg["ptrs"].clear()
+        pg["pool"] = None
+        if n:
+            pg["stats"]["flushes"] = pg["stats"].get("flushes", 0) + 1
+            from engine import capture_lock
+            capture_lock.graphs_reset()
+        return n
 
     def _fused(self) -> bool:
         """HY4_DFLY_FUSED: the round on the row kernels (`_run_lanes`), one lane or many with the same bits a lane."""

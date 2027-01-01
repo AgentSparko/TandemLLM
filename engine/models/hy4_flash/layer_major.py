@@ -27,6 +27,18 @@ WIN_ROW = 180_000
 WIN_MARGIN = 1.15
 
 
+def _mem_available_bytes() -> int:
+    """Reclaimable + free host memory from `/proc/meminfo` (bytes), or 0 when unavailable."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
 def rows_now(chunk: int, cap: int) -> int:
     """Largest layer-major window that fits in current free device memory less `MARGIN` (multiple of `chunk`)."""
     if cap <= chunk:
@@ -34,7 +46,12 @@ def rows_now(chunk: int, cap: int) -> int:
     if not torch.cuda.is_available():
         return cap
     from engine.cache import cuda_stats
+    from tools import gpu as _gpu
     free, _ = torch.cuda.mem_get_info()
+    if _gpu.profile().unified_memory:
+        ma = _mem_available_bytes()
+        if ma > free:
+            free = ma
     reserved, allocated = cuda_stats("reserved_bytes.all.current", "allocated_bytes.all.current")
     free += reserved - allocated
     fit = chunk + max(0, free - MARGIN) // ROW_BYTES

@@ -556,23 +556,7 @@ def _gpu_reserved():
         return {}
 
 
-def _unified_free():
-    """Free memory on the board.
-
-    GB10 shares one pool between the GPU and the host, so `nvidia-smi` reports N/A for used
-    memory and the only numbers that mean anything are the driver's own free/total and the
-    kernel's MemAvailable. The driver is asked first; /proc/meminfo is the fallback for a process
-    that has no CUDA context yet.
-    """
-    try:
-        import torch
-        capture_lock = ENGINE_HOOKS["capture_lock"] or _NoGuard
-        # SPD-249: a scrape runs on its own thread, and its driver call landed inside idle captures
-        with capture_lock.off_thread("metrics.unified_free"):
-            capture_lock.check("metrics.unified_free")
-            return float(torch.cuda.mem_get_info()[0])
-    except Exception:                                              # noqa: BLE001
-        pass
+def _meminfo_available() -> float | None:
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -580,7 +564,44 @@ def _unified_free():
                     return float(line.split()[1]) * 1024.0
     except Exception:                                              # noqa: BLE001
         pass
-    return {}
+    return None
+
+
+def _unified_free():
+    """Free memory on the board.
+
+    Unified-memory hosts (e.g. GB10) share one pool between the GPU and the host, and Linux page
+    cache from large model reads can make `torch.cuda.mem_get_info()[0]` underreport allocatable
+    memory by tens of GiB while `/proc/meminfo` `MemAvailable` counts reclaimable cache. The driver
+    call stays guarded by `capture_lock`; on unified-memory profiles, return `max(driver_free,
+    MemAvailable)`.
+    """
+    driver_free = None
+    driver_total = None
+    unified = False
+    try:
+        import torch
+        capture_lock = ENGINE_HOOKS["capture_lock"] or _NoGuard
+        # SPD-249: a scrape runs on its own thread, and its driver call landed inside idle captures
+        with capture_lock.off_thread("metrics.unified_free"):
+            capture_lock.check("metrics.unified_free")
+            f_b, t_b = torch.cuda.mem_get_info()
+            driver_free, driver_total = float(f_b), float(t_b)
+        try:
+            from tools import gpu as _gpu
+            unified = bool(_gpu.profile().unified_memory)
+        except Exception:                                          # noqa: BLE001
+            unified = False
+    except Exception:                                              # noqa: BLE001
+        pass
+    if driver_free is not None:
+        if unified:
+            ma = _meminfo_available()
+            if ma is not None and ma <= driver_total and ma > driver_free:
+                return ma
+        return driver_free
+    ma = _meminfo_available()
+    return ma if ma is not None else {}
 
 
 REGISTRY.add(Gauge("qse_requests_running", "generations the engine is working on",
