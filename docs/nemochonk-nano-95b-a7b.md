@@ -56,8 +56,10 @@ Three Triton kernels serve the packed rows (`tools/k_phase_mqa.py`, `tools/k_dsa
   keys once into a transient FP8 buffer and scans that.
 
 Measured on one DGX Spark (GB10) with `nemochonk-exl3-h2-mxfp4`: five passkeys planted in 255,535
-and 508,517 tokens of filler, thinking off, greedy. The per-token figure is the KV pool's peak
-committed bytes during the 512k run minus the 256k run, over the tokens between them.
+and 508,517 tokens of filler, thinking off, greedy. The per-token figure is the growth of the KV
+pool's peak committed bytes from the 256k run to the 512k run, over the 508,517 tokens of the 512k
+run: the pool still holds the 256k run's state while the 512k one fills, so that growth is the 512k
+run's own cache.
 
 | format | 256k recall | 512k recall | KV a token | prefill 256k / 512k | decode at 256k, prose / code |
 |-|-|-|-|-|-|
@@ -70,6 +72,14 @@ With `phase2` decode runs at the FP8 path's speed and prefill costs 16–22 % mo
 decoding the rows a chunk selects. The `phase15` row was measured with the decode-rows kernel and
 the BF16 attention, before the decode-inside-attention kernel was added. The packed indexer is a
 memory trade: 0.7 KB a token less, 20–35 % slower in this implementation.
+
+The setup wizard offers these formats as **KV cache format** (the Methods step): FP8, BF16, the two
+packed formats, and each of them with 3-bit indexer keys. Every option states its bytes a token (the
+sparse layers' K and V plus the indexer keys, which the estimate then uses) and what it costs in
+prefill and decode. Those costs were measured on the H2 + MXFP4 profile on one DGX Spark at 256k and
+512k tokens; other models and quantisations will differ. The field belongs to this model's entry
+alone, and an option may name the weight profiles it works with (`profiles`), which the wizard then
+refuses with the others.
 
 ## Packs and collection
 

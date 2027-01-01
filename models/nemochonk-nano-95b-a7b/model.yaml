@@ -393,7 +393,9 @@ parallelism:
     max: 40
     default: 8
   kv_hard_floor_gb: 4
-  kv_bytes_per_token: 4224
+  # a token of the pool: the eight sparse layers' K and V (4,224 at FP8) and the indexer's keys (1,056);
+  # the kv_format method below keeps the same count for every format it offers
+  kv_bytes_per_token: 5280
   typical_fill_tokens: 8192
   side_slot_const_gib: 0.65
   knobs:
@@ -404,6 +406,54 @@ parallelism:
     floor_gb: QSE_PARALLEL_FLOOR_GB
   fixed: {}
 methods:
+# The KV cache format of the eight sparse layers. The bytes are a token of the pool (the sparse layers'
+# K and V plus the indexer's keys). The speeds were measured on the H2 + MXFP4 profile on one DGX Spark
+# at 256k and 512k tokens, thinking off; other models and quantisations will differ.
+- id: kv_format
+  label: KV cache format
+  what: 'How the eight sparse layers keep their keys and values. FP8 is the model''s own cache. Packed 2-bit is 2.5x smaller, with prefill 16-22 % slower and decode about the same. Packed 1.5-bit is 2.8x smaller, with prefill about 16 % slower. The 3-bit indexer keys take another 0.7 KB a token off and cost 20-35 % of speed. Measured on the H2 + MXFP4 profile on one DGX Spark at 256k and 512k tokens; other models and quantisations will differ.'
+  type: enum
+  options:
+  - value: fp8
+    label: FP8 (default)
+    kv_bytes_per_token: 5280
+    env:
+      TANDEM_ENGINE_NEMOCHONK_SMQA_KV: fp8
+      TANDEM_ENGINE_NEMOCHONK_DSA_KV: fp8
+  - value: bf16
+    label: BF16 (2 % smaller than FP8 here, no scales; speed not measured)
+    kv_bytes_per_token: 5152
+    env:
+      TANDEM_ENGINE_NEMOCHONK_SMQA_KV: bf16
+      TANDEM_ENGINE_NEMOCHONK_DSA_KV: fp8
+  - value: phase2
+    label: Packed 2-bit (2.5x smaller; prefill +16-22 %, decode about the same)
+    kv_bytes_per_token: 2112
+    env:
+      TANDEM_ENGINE_NEMOCHONK_SMQA_KV: phase2
+      TANDEM_ENGINE_NEMOCHONK_DSA_KV: fp8
+  - value: phase15
+    label: Packed 1.5-bit (2.8x smaller; prefill +16 %, decode -12 to -45 % before the fused kernel)
+    kv_bytes_per_token: 1856
+    env:
+      TANDEM_ENGINE_NEMOCHONK_SMQA_KV: phase15
+      TANDEM_ENGINE_NEMOCHONK_DSA_KV: fp8
+  - value: phase2-idx
+    label: Packed 2-bit + 3-bit indexer keys (3.6x smaller; prefill +49-59 %, decode -21 %)
+    kv_bytes_per_token: 1456
+    env:
+      TANDEM_ENGINE_NEMOCHONK_SMQA_KV: phase2
+      TANDEM_ENGINE_NEMOCHONK_DSA_KV: phase3
+  - value: phase15-idx
+    label: Packed 1.5-bit + 3-bit indexer keys (4.4x smaller; prefill +45-46 %, decode -2 to -16 %)
+    kv_bytes_per_token: 1200
+    env:
+      TANDEM_ENGINE_NEMOCHONK_SMQA_KV: phase15
+      TANDEM_ENGINE_NEMOCHONK_DSA_KV: phase3
+  default: fp8
+  recommended: fp8
+  knob: null
+  docs: docs/nemochonk-nano-95b-a7b.md
 - id: default_max_tokens
   label: Default answer length
   what: Default max_tokens when a client does not specify one.

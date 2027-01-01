@@ -218,7 +218,14 @@ _COMPONENT = _obj({"id": _ID, "label": _STR, "group": {"enum": list(GROUPS)}, "w
                             "memory_max_gib", "elastic", "disk_gb", "depends_on", "conflicts", "knobs",
                             "assets", "docs", "note"))
 _FIELD = _obj({"id": _ID, "label": _STR, "what": _STR, "type": {"enum": list(FIELD_TYPES)},
-               "options": {"type": "array", "items": _obj({"value": _STR, "label": _STR})},
+               "options": {"type": "array", "items": _obj({
+                   "value": _STR, "label": _STR,
+                   # an option of a KV-format field (an enum with no knob of its own): the KV bytes a
+                   # token it keeps, the serve.env keys it sets, and the weight profiles it works with
+                   # (every profile, without `profiles`); checked in _cross
+                   "kv_bytes_per_token": {"type": "integer", "minimum": 1},
+                   "env": {"type": "object"},
+                   "profiles": _IDS}, required=("value", "label"))},
                "min": _NUM, "max": _NUM, "pattern": _STR,
                "default": {"type": ["string", "number", "boolean"]},
                "recommended": {"type": ["string", "number", "boolean"]},
@@ -580,6 +587,27 @@ def _cross(m: dict, root: str) -> list[str]:
                     errs.append(f"$.{group}[{i}].{which}: {why}")
             if f.get("docs") and not _docs_ok(f["docs"], root):
                 errs.append(f"$.{group}[{i}].docs: no file {f['docs']!r} in the repository")
+            # a KV-format field: every option keeps the cache in a stated number of bytes, sets stated
+            # serve.env keys, and works with the profiles it names (all of them, without `profiles`)
+            opts = f.get("options") or []
+            if not any("kv_bytes_per_token" in o or "env" in o or "profiles" in o for o in opts):
+                continue
+            at = f"$.{group}[{i}]"
+            if f["type"] != "enum" or f["knob"] is not None:
+                errs.append(f"{at}: kv_bytes_per_token / env / profiles belong to an enum field with no knob")
+            profs = {p["id"] for p in m["profiles"]}
+            for j, o in enumerate(opts):
+                oat = f"{at}.options[{j}]"
+                if "kv_bytes_per_token" not in o or not o.get("env"):
+                    errs.append(f"{oat}: every option of a KV-format field has kv_bytes_per_token and env")
+                for k, v in (o.get("env") or {}).items():
+                    if not re.match(ENV_KEY, k) or not isinstance(v, str) or not re.fullmatch(SAFE_VALUE, v):
+                        errs.append(f"{oat}.env.{k}: a serve.env key and a plain string value")
+                for pid in o.get("profiles") or []:
+                    if pid not in profs:
+                        errs.append(f"{oat}.profiles: no profile {pid!r}")
+                if o["value"] in (f["default"], f["recommended"]) and o.get("profiles"):
+                    errs.append(f"{oat}.profiles: the default option works with every profile")
     return errs
 
 
@@ -941,6 +969,21 @@ def step_field(m: dict, step, name: str) -> dict | None:
     return None
 
 
+def kv_format_option(m: dict, sel: dict) -> dict | None:
+    """The option a selection chose in the model's KV-format field (an enum whose options carry
+    `kv_bytes_per_token`), or None when the model has no such field, or the choice does not work with
+    the selection's weight profile."""
+    for group in ("methods", "advanced"):
+        for f in m[group]:
+            if f["type"] != "enum" or not any("kv_bytes_per_token" in o for o in f.get("options") or []):
+                continue
+            o = next((x for x in f["options"] if x["value"] == sel.get(group, {}).get(f["id"])), None)
+            if o is None or (o.get("profiles") and sel.get("profile") not in o["profiles"]):
+                return None
+            return o
+    return None
+
+
 def env_keys(m: dict) -> dict[str, str]:
     """Every serve.env key the model names -> where (for the knob test and the plan)."""
     out = {}
@@ -950,6 +993,9 @@ def env_keys(m: dict) -> dict[str, str]:
     for f in m["methods"] + m["advanced"]:
         if f["knob"]:
             out[f["knob"]] = f"{'methods' if f in m['methods'] else 'advanced'}.{f['id']}"
+        for o in f.get("options") or []:
+            for k in (o.get("env") or {}):
+                out[k] = f"{'methods' if f in m['methods'] else 'advanced'}.{f['id']}"
     for k, v in m["parallelism"]["knobs"].items():
         out[v] = f"parallelism.{k}"
     for k in m["parallelism"].get("fixed") or {}:

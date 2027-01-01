@@ -45,9 +45,23 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "env": {
+                  "type": "object"
+                },
+                "kv_bytes_per_token": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
                 "label": {
                   "maxLength": 2000,
                   "type": "string"
+                },
+                "profiles": {
+                  "items": {
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "value": {
                   "maxLength": 2000,
@@ -945,9 +959,23 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "env": {
+                  "type": "object"
+                },
+                "kv_bytes_per_token": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
                 "label": {
                   "maxLength": 2000,
                   "type": "string"
+                },
+                "profiles": {
+                  "items": {
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "value": {
                   "maxLength": 2000,

@@ -184,6 +184,10 @@ def overlay_values(m: dict, sel: dict) -> dict:
                 v = sel[group][f["id"]]
                 out[f["knob"]] = ("true" if v else "false") if isinstance(v, bool) else \
                     (f"{v:g}" if isinstance(v, float) else str(v))
+    # the KV format the selection chose sets its own serve.env keys (a field with no knob of its own)
+    fmt = registry.kv_format_option(m, sel)
+    if fmt is not None:
+        out.update(fmt["env"])
     bad = [key for key, v in out.items() if not re.match(registry.ENV_KEY, key) or not _value_ok(v)]
     if bad:
         raise ValueError(f"values that cannot go into run/setup.env: {', '.join(bad)}")
