@@ -462,7 +462,7 @@ class Hy4FlashServing:
         T = ids.numel()
         if start + T > self.st.cap:
             raise ValueError(f"the state holds {self.st.length} of {self.st.cap} rows: no room for {start + T - self.st.length} more")
-        if T <= PREFILL_CHUNK:
+        if T <= self.fn.UNIFIED_SUBCHUNK:
             self._ensure(start + T + BLOCK)
         self.graph_set.used()
         if T == 1 and start > 0 and not prompt:
@@ -474,8 +474,8 @@ class Hy4FlashServing:
             self._last = n.view(1, -1).clone()
             self.stats["decode_steps"] += 1
             return lg.view(1, 1, -1)
-        ensure_fn = (lambda end_r: self._ensure(int(end_r) + BLOCK)) if T > PREFILL_CHUNK else None
-        lg = self.fn.prefill(ids, self.st, ensure=ensure_fn)
+        ensure_fn = (lambda end_r: self._ensure(int(end_r) + BLOCK)) if T > self.fn.UNIFIED_SUBCHUNK else None
+        lg = self.fn.prefill(ids, self.st, ensure=ensure_fn, all_hidden=(T <= PREFILL_CHUNK))
         self._hidden = self.st.prompt_hidden.unsqueeze(0)
         self._last = self.st.prompt_hidden[-1:]
         self.stats["prefill_rows"] += T

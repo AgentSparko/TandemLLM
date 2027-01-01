@@ -2353,24 +2353,49 @@ class Hy4FlashEngine(Hy4FlashRef):
         return lg
 
     # ------------------------------------------------------------------------- prefill
+    #: sub-chunk size used on unified-memory GPUs when OS MemAvailable falls below UNIFIED_SUBCHUNK_AVAIL
+    UNIFIED_SUBCHUNK = 2048
+    UNIFIED_SUBCHUNK_AVAIL = 22 << 30
+
+    def _prefill_step(self, total: int) -> int:
+        """Chunk size for `prefill`: PREFILL_CHUNK normally, stepping down to UNIFIED_SUBCHUNK (2,048)
+        on unified-memory GPUs when raw OS MemAvailable is below UNIFIED_SUBCHUNK_AVAIL (22 GiB) so
+        a single chunk's transient workspace stays well below OS rapid-drop thresholds."""
+        if total <= self.UNIFIED_SUBCHUNK or self.device.type != "cuda":
+            return PREFILL_CHUNK
+        try:
+            from engine.models.hy4_flash import layer_major as LM
+            from tools import gpu as _gpu
+            if _gpu.profile().unified_memory:
+                ma = LM._mem_available_bytes()
+                if 0 < ma < self.UNIFIED_SUBCHUNK_AVAIL:
+                    return self.UNIFIED_SUBCHUNK
+        except Exception:                                          # noqa: BLE001
+            pass
+        return PREFILL_CHUNK
+
     @torch.no_grad()
-    def prefill(self, tokens: torch.Tensor, st: Hy4EngState, head: str = "last", ensure=None) -> torch.Tensor | None:
-        """A prompt appended in chunks of PREFILL_CHUNK. Logits of the last row [1, vocab] (`head` "last"),
-        of every row ("all"), or none; `prompt_hidden` keeps the last chunk's head inputs. Optional `ensure(end_rows)`
+    def prefill(self, tokens: torch.Tensor, st: Hy4EngState, head: str = "last", ensure=None,
+                all_hidden: bool = False) -> torch.Tensor | None:
+        """A prompt appended in chunks of PREFILL_CHUNK (or 2,048 on tight unified memory). Logits of the
+        last row [1, vocab] (`head` "last"), of every row ("all"), or none; `prompt_hidden` keeps the last
+        chunk's head inputs (or all rows concatenated when `all_hidden=True`). Optional `ensure(end_rows)`
         commits paged KV rows chunk-by-chunk before each chunk writes them."""
         tokens = tokens.reshape(-1).to(torch.int64).cpu()
         out = []
+        hiddens = [] if all_hidden else None
         total = int(tokens.shape[0])
+        step = self._prefill_step(total)
         prefetched: dict | None = None
         n_ctx = st.hist.shape[0]
         n_gram = self.cfg.engram_max_ngram_size
-        for i in range(0, total, PREFILL_CHUNK):
-            chunk = tokens[i:i + PREFILL_CHUNK]
+        for i in range(0, total, step):
+            chunk = tokens[i:i + step]
             if ensure is not None:
                 ensure(st.length + int(chunk.shape[0]))
             next_grams = None
-            if self.prefill_v2 and self.hashes and i + PREFILL_CHUNK < total:
-                nxt = tokens[i + PREFILL_CHUNK:i + 2 * PREFILL_CHUNK]
+            if self.prefill_v2 and self.hashes and i + step < total:
+                nxt = tokens[i + step:i + 2 * step]
                 if chunk.shape[0] >= n_ctx:
                     tail = chunk[-n_ctx:]
                 else:
@@ -2385,8 +2410,12 @@ class Hy4FlashEngine(Hy4FlashRef):
                 prefetched = next_box.get("reads")
             else:
                 n = self.forward_chunk(chunk, st)
+            if hiddens is not None:
+                hiddens.append(n)
             if head == "all":
                 out.append(self.head(n))
+        if hiddens is not None and len(hiddens) > 1:
+            st.prompt_hidden = self.prompt_hidden = torch.cat(hiddens, dim=0)
         if head == "all":
             return torch.cat(out)
         return self.head(st.prompt_hidden[-1:]) if head == "last" else None

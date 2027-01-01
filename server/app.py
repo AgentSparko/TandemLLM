@@ -4678,18 +4678,29 @@ def _turn_close(cid: str | None = None) -> str | None:
             _CLOSING_CV.notify_all()
 
 
-def _reread_gate(cid: str | None):
+def _reread_gate(cid: str | None, n_prompt: int | None = None):
     """The end read's memory gate (`ResidentPrefix.reread_end`'s `gate(n, rows)`): the gate a prefill passes, by the
-    same prices. The policy's gate on the live reserve for `rows` forwarded onto `n` (`Budget.gate`, the rows'
-    workspace, `count` False: a refusal is no request's; a side slot's the peak stage only, as `_par_admit` runs it),
-    then, with side slots, the admission's floor for that workspace (`Admission.check`, nothing recorded). False:
+    same prices. Refuses background cold re-reads of more than one prefix chunk of the prompt (e.g. when `pend` and
+    `anchors` were shed and `reread_end` would re-prefill a long conversation from row 0), then checks the policy's
+    gate on the live reserve (`Budget.gate`) and, with side slots, the admission's floor (`Admission.check`). False:
     the read does not run and no end is kept. Returns (gate, whether the policy holds a workspace for it)."""
     mem = dict.get(STATE, "mem")
     pool = dict.get(STATE, "pool")
     adm = getattr(pool, "admission", None) if pool is not None else None
+    chunk = int(dict.get(STATE, "prefix_chunk") or 0) or 4096
     held: list = []
 
     def gate(n: int, rows: int) -> bool:
+        if n_prompt is not None:
+            prompt_reread = int(rows) - max(0, int(n) - int(n_prompt))
+            if int(n_prompt) > chunk and prompt_reread > chunk:
+                print(f"[cache] {cid or '-'} end re-read refused: would cold re-read {prompt_reread:,} prompt rows "
+                      f"of {int(n_prompt):,} (> {chunk:,})", flush=True)
+                return False
+        elif int(rows) > 2 * chunk and int(rows) >= int(n) - chunk:
+            print(f"[cache] {cid or '-'} end re-read refused: cold re-read of {int(rows):,} of {int(n):,} rows",
+                  flush=True)
+            return False
         if mem is not None and getattr(mem, "on", False):
             try:
                 mem.gate(int(n), count=False, rows=int(rows), ceiling=slots_mod.current() is None)
@@ -4811,7 +4822,7 @@ def _close_read(committed: list[int], conv_id: str | None, n_p: int, hidden: lis
         if res.promote_guest(eng, drafter, committed, n_p, conv_id) and STATE.get("verbose"):
             print(f"[parallel] guest kept as the slot's conversation: {n_p} prompt tokens, "
                   f"{old_owner or 'the old one'} cut from {old_valid} to its shared head", flush=True)
-    gate, held = _reread_gate(cid)
+    gate, held = _reread_gate(cid, n_prompt=n_p)
     pool = dict.get(STATE, "pool")
     turn_hook = _par_chunks(None) if pool is not None else None
 
@@ -8293,6 +8304,72 @@ def _kv_reclaim_idle(d: dict, owner) -> int:
     return got
 
 
+UNIFIED_PREFILL_RECLAIM_AT = 22 << 30
+UNIFIED_PREFILL_RECLAIM_TO = 23 << 30
+
+
+def _unified_reclaim_headroom(owner, fwd: int = 0,
+                              trigger: int = UNIFIED_PREFILL_RECLAIM_AT,
+                              target: int = UNIFIED_PREFILL_RECLAIM_TO) -> int:
+    """On unified-memory GPUs, before a multi-chunk prefill starts with tight raw OS MemAvailable
+    (< `trigger`), return unused caching-allocator blocks and reclaim idle slots' KV pages (spilling
+    to NVMe first) up to `target` so the first prefill chunk's workspace allocation cannot trip OS
+    rapid-drop watchdogs even when `GuardedPool`'s live guard is below `trigger`."""
+    try:
+        from tools import gpu as _gpu
+        if not _gpu.profile().unified_memory:
+            return 0
+    except Exception:                                              # noqa: BLE001
+        return 0
+    mi = slots_mod.read_meminfo()
+    avail = mi.get("MemAvailable") if mi else None
+    if avail is None or avail >= trigger:
+        return 0
+    want = max(1, int(target) - int(avail))
+    got = 0
+    ran, freed_alloc = _try_empty_allocator("unified_headroom", blocking=False)
+    if ran and freed_alloc:
+        got += int(freed_alloc)
+    kp = kvpool.POOL
+    if kp is not None:
+        allowed = {"written_side", "idle_side", "idle_slot0", "unwritten_side"}
+        _RECLAIM.wait = True
+        try:
+            for name, fn in list(kp.reclaimers):
+                if name not in allowed:
+                    continue
+                mi2 = slots_mod.read_meminfo()
+                avail_now = mi2.get("MemAvailable") if mi2 else None
+                if avail_now is not None and avail_now >= target:
+                    break
+                need_now = (max(1, int(target) - int(avail_now)) if avail_now is not None
+                            else max(1, want - got))
+                t0 = time.perf_counter()
+                try:
+                    n = int(fn(need_now, owner) or 0)
+                except Exception:                                  # noqa: BLE001
+                    logbuf.print_exc()
+                    n = 0
+                if n:
+                    got += n
+                    kp.stats["reclaims"] += 1
+                    kp.stats["reclaimed_bytes"] += n
+                    _reclaim_lines("[kv-pool] unified headroom reclaim",
+                                   {"level": name, "bytes": n,
+                                    "ms": round((time.perf_counter() - t0) * 1e3), "owner": owner})
+        finally:
+            _RECLAIM.wait = False
+    if got:
+        _trim_host("unified_headroom")
+        mi3 = slots_mod.read_meminfo()
+        avail_end = mi3.get("MemAvailable") if mi3 else None
+        if avail_end is not None:
+            print(f"[memory] unified prefill headroom ({owner}, fwd={int(fwd):,}): "
+                  f"MemAvailable {_gib(avail)} -> {_gib(avail_end)} GiB (freed {_gib(got)} GiB)",
+                  flush=True)
+    return got
+
+
 def _memory_release(want: int, why: str = "sandbox") -> dict:
     """SRV-483, `POST /v1/cache/release`: room on the unified memory for something beside the
     engine, a chat's sandbox (TandemApp's chatd/sandbox.py), which has priority over what the engine holds
@@ -10642,6 +10719,9 @@ class Handler(BaseHTTPRequestHandler):
                 freed += got
                 ok, d = reserve_again()
             if ok:
+                if est["fwd"] >= 4096:
+                    with _turn_mine(pool, _par_index()):
+                        _unified_reclaim_headroom(owner, est["fwd"])
                 return True
         i = _par_index()
         burst = getattr(pool, "burst", None)
@@ -10684,6 +10764,9 @@ class Handler(BaseHTTPRequestHandler):
                   f"{slots_mod.Admission.describe(d)}{emp}", flush=True)
             if deadline is not None:
                 deadline.extend(waited)
+            if est["fwd"] >= 4096:
+                with _turn_mine(pool, _par_index()):
+                    _unified_reclaim_headroom(owner, est["fwd"])
             return True
         try:
             while time.monotonic() < until:

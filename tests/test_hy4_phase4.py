@@ -124,3 +124,92 @@ def test_segment_cache_submessage_splits_and_oversized_guard():
     big = "<|im_start|>user\n" + ("x" * 600) + "<|im_end|>\n"
     assert seg.encode(big) == tok(big)["input_ids"]
     assert len(seg._d) >= before_entries
+
+
+def test_reread_gate_refuses_cold_full_reread():
+    from server import app as A
+
+    old_chunk = A.STATE.get("prefix_chunk")
+    old_mem = A.STATE.get("mem")
+    old_pool = A.STATE.get("pool")
+    A.STATE["prefix_chunk"] = 4096
+    A.STATE["mem"] = None
+    A.STATE["pool"] = None
+    try:
+        gate, _ = A._reread_gate("c1", n_prompt=36_000)
+        # Normal pend (answer only: 200 rows) -> allowed
+        assert gate(36_200, 200) is True
+        # Normal 1-chunk anchor fallback (3,232 prompt rows + 200 answer rows) -> allowed
+        assert gate(36_200, 3_432) is True
+        # Cold fallback from row 0 (36,000 prompt rows + 200 answer rows) -> refused
+        assert gate(36_200, 36_200) is False
+        # Short prompt (< 1 chunk) cold re-read -> allowed
+        gate_short, _ = A._reread_gate("c2", n_prompt=1_200)
+        assert gate_short(1_400, 1_400) is True
+        # Legacy caller without n_prompt -> still refuses > 2*chunk cold full re-read
+        gate_legacy, _ = A._reread_gate("c3")
+        assert gate_legacy(24_200, 24_200) is False
+        assert gate_legacy(24_200, 300) is True
+    finally:
+        A.STATE["prefix_chunk"] = old_chunk
+        A.STATE["mem"] = old_mem
+        A.STATE["pool"] = old_pool
+
+
+def test_unified_reclaim_headroom_and_prefill_step(monkeypatch):
+    from types import SimpleNamespace
+    from server import app as A
+    from server import slots as S
+    from engine import kvpool as KP
+    from tools import gpu as GPU
+
+    # 1. _unified_reclaim_headroom triggers only when unified_memory=True and MemAvailable < 22 GiB
+    avail_seq = [19 << 30, 19 << 30, 23 << 30, 23 << 30]
+    calls = []
+
+    def fake_meminfo():
+        v = avail_seq.pop(0) if len(avail_seq) > 1 else avail_seq[0]
+        return {"MemAvailable": v}
+
+    class FakePool:
+        def __init__(self):
+            self.stats = {"reclaims": 0, "reclaimed_bytes": 0}
+            self.reclaimers = [
+                ("caches", lambda want, owner: calls.append(("caches", want)) or (1 << 30)),
+                ("written_side", lambda want, owner: calls.append(("written_side", want)) or (4 << 30)),
+                ("idle_side", lambda want, owner: calls.append(("idle_side", want)) or (1 << 30)),
+            ]
+
+    monkeypatch.setattr(GPU, "profile", lambda: SimpleNamespace(unified_memory=True))
+    monkeypatch.setattr(S, "read_meminfo", fake_meminfo)
+    monkeypatch.setattr(A, "_try_empty_allocator", lambda why, blocking=False: (True, 0))
+    monkeypatch.setattr(A, "_trim_host", lambda why: None)
+    monkeypatch.setattr(KP, "POOL", FakePool())
+
+    got = A._unified_reclaim_headroom("slot0", fwd=168_000)
+    assert got == (4 << 30)
+    assert [c[0] for c in calls] == ["written_side"], f"expected only written_side (not caches/idle_side), got {calls}"
+
+    # When already >= 22 GiB, no reclaimers run
+    calls.clear()
+    avail_seq[:] = [24 << 30]
+    assert A._unified_reclaim_headroom("slot0", fwd=168_000) == 0
+    assert calls == []
+
+    # 2. Hy4FlashEngine._prefill_step steps down to 2048 under tight unified memory (< 22 GiB)
+    from engine.models.hy4_flash import engine as HE
+    from engine.models.hy4_flash import layer_major as LM
+
+    fake_fn = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        UNIFIED_SUBCHUNK=HE.Hy4FlashEngine.UNIFIED_SUBCHUNK,
+        UNIFIED_SUBCHUNK_AVAIL=HE.Hy4FlashEngine.UNIFIED_SUBCHUNK_AVAIL,
+    )
+    monkeypatch.setattr(LM, "_mem_available_bytes", lambda: 19 << 30)
+    assert HE.Hy4FlashEngine._prefill_step(fake_fn, 4096) == 2048
+    assert HE.Hy4FlashEngine._prefill_step(fake_fn, 1024) == 4096
+    monkeypatch.setattr(LM, "_mem_available_bytes", lambda: 25 << 30)
+    assert HE.Hy4FlashEngine._prefill_step(fake_fn, 4096) == 4096
+    monkeypatch.setattr(GPU, "profile", lambda: SimpleNamespace(unified_memory=False))
+    monkeypatch.setattr(LM, "_mem_available_bytes", lambda: 19 << 30)
+    assert HE.Hy4FlashEngine._prefill_step(fake_fn, 4096) == 4096

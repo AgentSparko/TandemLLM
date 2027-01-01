@@ -273,7 +273,7 @@ GOLDEN_FP4 = {
     # EXL3 dequant + V2 dense splits + calibrated GB10 prices, unified MemAvailable + bounded graph caches +
     # fadvise load + per-chunk/wave KV commits + 256k multi-chunk shared-prefix joint prefill, and opt-in HY4_PF_FP8
     # (default 0: bit-identical)
-    "hy_v4_flash": "352ef1092fcd207d54e1a0823a283141cb4e016ddc960ae12e84d8e79bd3baff",
+    "hy_v4_flash": "56636191b65ce74a337e23b291572dd6c0ea158582e33c3d01bad6be3398aac5",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
