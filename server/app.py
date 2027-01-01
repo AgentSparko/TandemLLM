@@ -2198,6 +2198,19 @@ def _window_grant(nbytes: int) -> bool:
     gib = 1 << 30
     mem, more = dict.get(STATE, "mem"), 0
     try:
+        # On unified-memory GPUs, require >= 25 GiB raw OS MemAvailable before granting a multi-chunk window burst
+        # so transient window workspace + concurrent spill cannot cross OS rapid-drop watchdogs.
+        try:
+            from tools import gpu as _gpu
+            if _gpu.profile().unified_memory:
+                mi = slots_mod.read_meminfo()
+                avail = mi.get("MemAvailable") if mi else None
+                if avail is not None and avail < (25 << 30):
+                    print(f"[pf-window] {nbytes / gib:.2f} GiB past the chunks' workspace: unified MemAvailable "
+                          f"{avail / gib:.2f} GiB < 25.00 GiB; chunk-major", flush=True)
+                    return False
+        except Exception:                                          # noqa: BLE001
+            pass
         if mem is not None and getattr(mem, "on", False):
             more = mem.window(int(nbytes))
             if more is None:

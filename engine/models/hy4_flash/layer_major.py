@@ -22,8 +22,8 @@ ROW_BYTES = 180 * 1024
 #: free memory headroom preserved for unified memory and concurrent decode slots
 MARGIN = 6 << 30
 #: minimum OS MemAvailable on unified-memory GPUs before stepping down from multi-chunk windows to single chunks
-#: (an 8k layer-major window allocates ~2.8 GiB scratch in <0.25s; keeping 22 GiB floor preserves >19 GiB headroom)
-UNIFIED_MIN_AVAIL = 22 << 30
+#: (an 8k layer-major window + concurrent spill can swing ~4.5 GiB in <0.25s; keeping 25 GiB floor preserves >20 GiB)
+UNIFIED_MIN_AVAIL = 25 << 30
 #: window memory pricing above chunk-major workspace (`window_bytes`, gated by cache.py WINDOW_GRANT)
 WIN_FIXED = int(1.00 * (1 << 30))
 WIN_ROW = 180_000

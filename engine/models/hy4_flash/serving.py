@@ -339,11 +339,13 @@ class Hy4FlashServing:
         return True
 
     def window_ok(self, i: int) -> bool:
-        """SPD-374 (HY4_PF_WINDOW): whether engine/cache.py may run consecutive prompt chunks layer-major."""
+        """SPD-374 (HY4_PF_WINDOW): whether engine/cache.py may run consecutive prompt chunks layer-major.
+        Checks live unified-memory headroom via `LM.rows_now` so tight-memory prefills fall back to streaming
+        chunk-major before cache.py pre-allocates multi-chunk snapshot buffers or asks for WINDOW_GRANT."""
         if type(self) is not Hy4FlashServing:
             return False
         from engine.models.hy4_flash import layer_major as LM
-        return LM.ROWS > PREFILL_CHUNK and LM.ok(self.fn, self.st)
+        return LM.ROWS > PREFILL_CHUNK and LM.ok(self.fn, self.st) and LM.rows_now(PREFILL_CHUNK, LM.ROWS) > PREFILL_CHUNK
 
     def window_bytes(self, plan: list, lines: bool) -> int:
         """SPD-374: extra bytes asked of the memory policy (`WINDOW_GRANT`) before running a layer-major window."""
