@@ -1396,6 +1396,10 @@ class Meeting:
                     "pending": sorted(self.pending), **self.stats}
 
 
+#: Side slots holding at least this many resident tokens are preserved over empty/smaller free slots in `take_side`.
+AFF_NO_CLOBBER_MIN_LOSS = 2048
+
+
 class Pool:
     """The slots: slot 0 (the server's own engine, behind `LOCK`) and the side slots. Requests
     queue for slot 0 the way they always did (server/app.py `_take`); a request that may use a side
@@ -1457,13 +1461,15 @@ class Pool:
         return None
 
     def _order(self, s: Slot):
-        """`take_side`'s order: the smallest window, then (SPD-257, `lru`) the conversation served longest
-        ago. A new chat that lands on the lowest free slot replaced, or became a guest of, whatever
-        conversation that slot held, however recent; the stable sort keeps the index order on a tie."""
+        """`take_side`'s order: the smallest window, then empty/small slots (< `AFF_NO_CLOBBER_MIN_LOSS` resident
+        tokens) before slots holding a large active conversation, then (SPD-257, `lru`) the conversation served
+        longest ago. When `lru` is off, index order is preserved."""
         if not self.lru:
-            return (s.max_len, 0.0)
+            return (s.max_len, 0, 0.0)
         res = (s.values or {}).get("resident")
-        return (s.max_len, float(getattr(res, "t_used", 0.0) or 0.0))
+        valid = int(getattr(res, "valid", 0) or 0)
+        protect = 1 if valid >= AFF_NO_CLOBBER_MIN_LOSS else 0
+        return (s.max_len, protect, float(getattr(res, "t_used", 0.0) or 0.0))
 
     @staticmethod
     def _carry_fresh(s: Slot, keep_carry_s: float, now: float) -> bool:

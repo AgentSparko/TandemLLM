@@ -484,6 +484,18 @@ TEXT_DEFAULTS = {
 }
 
 _WORD_RE = re.compile(r"\S+")
+_CODE_LINE_RE = re.compile(r"^(?:\s{4,}|\t|\||[+-]\s|case\s|assert\s|def\s|fn\s|pub\s|let\s|const\s)")
+
+
+def _is_structured_code_or_table(text: str) -> bool:
+    """True when `text` is inside an unclosed fenced code block or ends in dense structured code/table lines."""
+    if text.count("```") % 2 == 1:
+        return True
+    lines = [ln for ln in text[-4096:].splitlines() if ln.strip()][-32:]
+    if len(lines) < 8:
+        return False
+    hits = sum(1 for ln in lines if _CODE_LINE_RE.match(ln))
+    return hits * 5 >= len(lines) * 3  # >= 60% structured code/table lines
 
 
 def _word_novelty(text: str, half_words: int, gram: int) -> float | None:
@@ -504,16 +516,18 @@ def check_text_loop(text: str, tokens: int, cfg: dict | None = None) -> Verdict 
     """Detect verbatim or near-verbatim repetition loops in visible answer text.
 
     Guards the answer phase outside `<think>` and outside open tool calls so a forced
-    `CLOSE_REASONING` or degenerate generation cannot loop to `max_tokens`.
+    `CLOSE_REASONING` or degenerate generation cannot loop to `max_tokens`. Structured code
+    blocks and markdown tables use stricter repeat/novelty thresholds to avoid false positives.
     """
     c = dict(TEXT_DEFAULTS, **(cfg or {}))
     if not text:
         return None
+    structured = _is_structured_code_or_table(text)
     p, span = periodic_tail(text, c["max_period"], c["probe"])
     if p:
         long_ = p >= c["long_period"]
-        reps = c["long_repeats"] if long_ else c["min_repeats"]
-        min_span = c["long_span_chars"] if long_ else c["span_chars"]
+        reps = c["long_repeats"] if long_ else (c["min_repeats"] + 6 if structured else c["min_repeats"])
+        min_span = c["long_span_chars"] if long_ else (int(c["span_chars"] * 1.5) if structured else c["span_chars"])
         if span >= reps * p and span >= min_span:
             at = len(text) - span
             return Verdict("periodic", tokens, len(text), period=p, repeats=span / p,
@@ -521,9 +535,11 @@ def check_text_loop(text: str, tokens: int, cfg: dict | None = None) -> Verdict 
                            detail={"tier": "long" if long_ else "short", "scope": "text"})
     if tokens >= c["novelty_tokens"]:
         nov = _word_novelty(text, c["novelty_words"], c["novelty_gram"])
-        if nov is not None and nov < c["novelty_below"]:
+        nov_lim = c["novelty_below"] * 0.5 if structured else c["novelty_below"]
+        rat_lim = c["novelty_ratio"] * 1.5 if structured else c["novelty_ratio"]
+        if nov is not None and nov < nov_lim:
             r = ratio(text[-min(len(text), 8192):])
-            if r >= c["novelty_ratio"]:
+            if r >= rat_lim:
                 return Verdict("novelty", tokens, len(text), ratio=r,
                                detail={"novelty": round(nov, 4), "scope": "text"})
     return None

@@ -23,6 +23,9 @@ import threading
 from collections import OrderedDict
 
 SPLIT_TOKENS = ("<|im_start|>", "<|im_end|>")
+#: Additional clean added tokens (no strip/normalize flags) that safely split sub-message spans
+#: (e.g. tool calls, tool responses, reasoning blocks, with optional `:suffix`) without altering BPE boundaries.
+_EXTRA_SPLIT_RE = re.compile(r"^</?(?:think|tool_call|tool_calls|tool_response)(?::[A-Za-z0-9_]+)?>$")
 
 
 def _clean_added(at) -> str | None:
@@ -35,12 +38,30 @@ def _clean_added(at) -> str | None:
     return str(content)
 
 
+def _add_extra_splits(tok, added: dict, out: dict[str, int]) -> dict[str, int]:
+    """Include any clean added sub-message tags that round-trip to their single token id."""
+    for tid, at in added.items():
+        content = getattr(at, "content", None)
+        if not isinstance(content, str) or content in out or not _EXTRA_SPLIT_RE.match(content):
+            continue
+        if _clean_added(at) is None:
+            continue
+        try:
+            got = list(tok(content, add_special_tokens=False)["input_ids"])
+        except Exception:                                          # noqa: BLE001
+            continue
+        if got == [int(tid)]:
+            out[content] = int(tid)
+    return out
+
+
 def _split_ids(tok) -> dict[str, int]:
     """The split tokens this tokenizer has as plain added tokens, with their ids; {} if any is
     missing or carries a flag that changes how the text around it is cut.
 
     Checks the default chat-turn tokens first, then falls back to `tok.template_marks()` when a
-    tokenizer wrapper exposes custom turn opener/closer added tokens.
+    tokenizer wrapper exposes custom turn opener/closer added tokens. Also adds clean added
+    sub-message delimiters (`EXTRA_SPLIT_TOKENS`) so large tool/thinking spans cache independently.
     """
     added = getattr(tok, "added_tokens_decoder", None) or {}
     found: dict[str, int] = {}
@@ -51,7 +72,7 @@ def _split_ids(tok) -> dict[str, int]:
                 return {}
             found[content] = int(tid)
     if len(found) == len(SPLIT_TOKENS):
-        return found
+        return _add_extra_splits(tok, added, found)
     marks_fn = getattr(tok, "template_marks", None)
     if not callable(marks_fn):
         return {}
@@ -77,7 +98,7 @@ def _split_ids(tok) -> dict[str, int]:
         if got != [tid]:
             return {}
         out[content] = tid
-    return out if len(out) == 2 else {}
+    return _add_extra_splits(tok, added, out) if len(out) == 2 else {}
 
 
 class SegmentCache:
@@ -122,11 +143,12 @@ class SegmentCache:
                 else:
                     got = self._encode_piece(part)
                     self.stats["tokens_encoded"] += len(got)
-                    self._d[part] = got
-                    self.tokens += len(got)
-                    while self.tokens > self.max_tokens and self._d:
-                        _, old = self._d.popitem(last=False)
-                        self.tokens -= len(old)
+                    if len(got) <= self.max_tokens:
+                        self._d[part] = got
+                        self.tokens += len(got)
+                        while self.tokens > self.max_tokens and self._d:
+                            _, old = self._d.popitem(last=False)
+                            self.tokens -= len(old)
                 out.extend(got)
             return out
 

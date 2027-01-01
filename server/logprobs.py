@@ -85,7 +85,7 @@ class Formatter:
             if isinstance(piece, str) and piece and all(c in _DECODER for c in piece):
                 raw = bytes(_DECODER[c] for c in piece)
         if raw is None:
-            raw = self.tok.decode([int(tid)], skip_special_tokens=False).encode("utf-8")
+            raw = self.tok.decode([int(tid)], skip_special_tokens=False).encode("utf-8", errors="replace")
         got = (raw.decode("utf-8", errors="replace"), list(raw))
         if len(self.cache) < 65536:
             self.cache[tid] = got
