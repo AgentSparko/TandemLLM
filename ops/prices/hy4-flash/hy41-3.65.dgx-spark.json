@@ -1,0 +1,100 @@
+{
+ "0": {
+  "chain": {
+   "1": 44.05,
+   "2": 50.24,
+   "3": 54.72,
+   "4": 58.61,
+   "5": 60.57,
+   "6": 62.59,
+   "7": 65.63,
+   "8": 68.3
+  },
+  "plain": {
+   "1": 44.75
+  },
+  "spec": {
+   "1": 15.05
+  },
+  "prime": {
+   "1": 0.001
+  },
+  "draft": {
+   "1": 6.95
+  }
+ },
+ "4096": {
+  "chain": {
+   "1": 45.48,
+   "2": 49.21,
+   "3": 54.73,
+   "4": 60.11,
+   "5": 65.71,
+   "6": 70.05,
+   "7": 77.99,
+   "8": 82.99
+  },
+  "plain": {
+   "1": 46.18
+  },
+  "spec": {
+   "1": 17.99
+  },
+  "prime": {
+   "1": 0.001
+  },
+  "draft": {
+   "1": 6.95
+  }
+ },
+ "16384": {
+  "chain": {
+   "1": 45.29,
+   "2": 52.88,
+   "3": 58.68,
+   "4": 64.55,
+   "5": 69.84,
+   "6": 73.59,
+   "7": 77.77,
+   "8": 80.92
+  },
+  "plain": {
+   "1": 45.99
+  },
+  "spec": {
+   "1": 17.57
+  },
+  "prime": {
+   "1": 0.001
+  },
+  "draft": {
+   "1": 6.95
+  }
+ },
+ "65536": {
+  "chain": {
+   "1": 44.69,
+   "2": 51.9,
+   "3": 58.77,
+   "4": 64.92,
+   "5": 71.34,
+   "6": 74.89,
+   "7": 79.95,
+   "8": 83.95
+  },
+  "plain": {
+   "1": 45.39
+  },
+  "spec": {
+   "1": 18.18
+  },
+  "prime": {
+   "1": 0.001
+  },
+  "draft": {
+   "1": 6.95
+  }
+ },
+ "step_ms": 3.46,
+ "measured": "2027-01-01, Hy4.1-flash EXL3 3.65 with embedded 5-layer K=6 DFly2.1 (block_size=8, 7 drafted tokens, fuse012, low-rank rank-128 logit_correction, Q=7 split-K Flash-MLA + packed K=8 kv_b_proj vdense_xh + dq8_aligned_6/8bits + hy4-dense-splits x6/x8) on one NVIDIA DGX Spark (GB10), real prose+code corpus. chain: 1..8-row CUDA-graphed verify + commit median of 7 at ctx 1500/3600/12000/40000; draft: CUDA-graphed DFly2.1 7-token round (6.95 ms)."
+}

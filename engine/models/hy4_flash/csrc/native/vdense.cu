@@ -8,6 +8,53 @@ static void hy4_launch_plain(void (*k)(KArgs...), dim3 grid, dim3 block, size_t 
     TORCH_CHECK(e == cudaSuccess, "hy4_native launch: ", cudaGetErrorString(e));
 }
 
+// Byte-aligned 8-bit EXL3 tile dequant (1x LDS.64 + 1x warp shuffle + immediate SHF/BFE -> 0-bit diff vs dq4<8>).
+__device__ __forceinline__ void dq8_aligned_8bits(const uint32_t* ptr, int lane, FragB& f0, FragB& f1) {
+    const uint2 bc = *reinterpret_cast<const uint2*>(ptr + (lane << 1));
+    const uint32_t a = __shfl_sync(0xffffffffu, bc.y, (lane - 1) & 31);
+    uint32_t w0, w2, w4, w6;
+    FSHF_IMM(w0, bc.x, a, 24);
+    const uint32_t w1 = bc.x >> 16;
+    BFE16_IMM(w2, bc.x, 8);
+    const uint32_t w3 = bc.x;
+    FSHF_IMM(w4, bc.y, bc.x, 24);
+    const uint32_t w5 = bc.y >> 16;
+    BFE16_IMM(w6, bc.y, 8);
+    const uint32_t w7 = bc.y;
+    f0.r[0] = dec2(w0, w1); f0.r[1] = dec2(w2, w3);
+    f1.r[0] = dec2(w4, w5); f1.r[1] = dec2(w6, w7);
+}
+
+// Aligned 6-bit EXL3 tile dequant (2x LDS.32 + 1x warp shuffle + compile-time SHF_IMM, zero % 48 -> 0-bit diff vs dq4<6>).
+__device__ __forceinline__ void dq8_aligned_6bits(const uint32_t* ptr, int lane, FragB& f0, FragB& f1) {
+    const int idx = (lane * 3) >> 1;
+    const uint32_t u0 = ptr[idx];
+    const uint32_t u1 = ptr[idx + 1];
+    const uint32_t prev = __shfl_sync(0xffffffffu, u1, (lane - 1) & 31);
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    if ((lane & 1) == 0) {
+        FSHF_IMM(w3, u0, prev, 8);
+        FSHF_IMM(w2, u0, prev, 14);
+        FSHF_IMM(w1, u0, prev, 20);
+        FSHF_IMM(w0, u0, prev, 26);
+        FSHF_IMM(w7, u1, u0, 16);
+        FSHF_IMM(w6, u1, u0, 22);
+        FSHF_IMM(w5, u1, u0, 28);
+        w4 = u0 >> 2;
+    } else {
+        FSHF_IMM(w3, u1, u0, 24);
+        FSHF_IMM(w2, u1, u0, 30);
+        w1 = u0 >> 4;
+        w0 = u0 >> 10;
+        w7 = u1;
+        FSHF_IMM(w6, u1, u0, 6);
+        FSHF_IMM(w5, u1, u0, 12);
+        FSHF_IMM(w4, u1, u0, 18);
+    }
+    f0.r[0] = dec2(w0, w1); f0.r[1] = dec2(w2, w3);
+    f1.r[0] = dec2(w4, w5); f1.r[1] = dec2(w6, w7);
+}
+
 // ------------------------------------------------------------------- Hy4-flash: the value half, packed
 // The attention's value half is a slice of kv_b_proj's output columns a head: head h owns columns
 // [h per + off, h per + off + V) and reads its own input row (the head's weighted latent sum). One CTA a
@@ -124,7 +171,9 @@ __global__ void __launch_bounds__(32 * WARPS) hy4_vdense_rows_kernel(const __nv_
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             FragB f0, f1;
-            dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
+            if constexpr (KB == 8) dq8_aligned_8bits(buf + j * rg.TW, lane, f0, f1);
+            else if constexpr (KB == 6) dq8_aligned_6bits(buf + j * rg.TW, lane, f0, f1);
+            else dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
             mma(acc[j][0], a0, a1, a2, a3, f0.r[0], f0.r[1]);
             mma(acc[j][1], a0, a1, a2, a3, f1.r[0], f1.r[1]);
         }
@@ -240,7 +289,9 @@ __global__ void __launch_bounds__(32 * WARPS) hy4_vdense_rows_wide_kernel(const 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             FragB f0, f1;
-            dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
+            if constexpr (KB == 8) dq8_aligned_8bits(buf + j * rg.TW, lane, f0, f1);
+            else if constexpr (KB == 6) dq8_aligned_6bits(buf + j * rg.TW, lane, f0, f1);
+            else dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 mma(acc[mt][j][0], a0[mt], a1[mt], a2[mt], a3[mt], f0.r[0], f0.r[1]);

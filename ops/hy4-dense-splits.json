@@ -1,5 +1,5 @@
 {
- "_about": "Hy4-flash's dense EXL3 splits for tools/fn_kernels.dense, one entry a (N, Kin, bits) its pack multiplies by where a measured split beat the device's rule by more than 3 %: a sweep of (S, warps) over each shape's projections of the 3.08 pack on one DGX Spark, 2026-11-19 (one row, CUDA graph, ms for the whole group of that shape in a decode step). Applied by engine/models/hy4_flash/load.py to shapes no other family's table holds.",
+ "_about": "Hy4-flash's dense EXL3 splits for tools/fn_kernels.dense, one entry a (N, Kin, bits) its pack multiplies by where a measured split beat the device's rule by more than 3 %: x5 from the 3.08 pack (2026-11-19), x6/x8 from cold-DRAM sweeps over loaded Hy4.1-flash V2 (3.65/4.18) layer groups on one DGX Spark (GB10). Applied by engine/models/hy4_flash/load.py to shapes no other family's table holds.",
  "3072x16384x5": {
   "S": 2,
   "warps": 8,
@@ -26,6 +26,83 @@
   "warps": 8,
   "ms_group": 0.722,
   "ms_default": 1.208,
+  "default": "S8 w4"
+ },
+ "4608x3072x8": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 2.59,
+  "ms_default": 2.78,
+  "default": "S4 w4"
+ },
+ "1536x3072x8": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 1.01,
+  "ms_default": 1.19,
+  "default": "S8 w4"
+ },
+ "3072x1536x8": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 2.00,
+  "ms_default": 2.50,
+  "default": "S4 w4"
+ },
+ "2048x1024x8": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 0.10,
+  "ms_default": 0.21,
+  "default": "S8 w4"
+ },
+ "3072x8192x8": {
+  "S": 2,
+  "warps": 4,
+  "ms_group": 1.31,
+  "ms_default": 1.37,
+  "default": "S4 w4"
+ },
+ "18048x3072x6": {
+  "S": 2,
+  "warps": 4,
+  "ms_group": 5.22,
+  "ms_default": 5.32,
+  "default": "S1 w4"
+ },
+ "9856x3072x6": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 1.22,
+  "ms_default": 1.34,
+  "default": "S2 w4"
+ },
+ "3072x16384x6": {
+  "S": 2,
+  "warps": 8,
+  "ms_group": 4.74,
+  "ms_default": 5.10,
+  "default": "S4 w4"
+ },
+ "3072x9216x6": {
+  "S": 2,
+  "warps": 4,
+  "ms_group": 0.50,
+  "ms_default": 0.56,
+  "default": "S4 w4"
+ },
+ "1024x3072x6": {
+  "S": 2,
+  "warps": 8,
+  "ms_group": 0.47,
+  "ms_default": 0.78,
+  "default": "S8 w4"
+ },
+ "640x3072x6": {
+  "S": 2,
+  "warps": 8,
+  "ms_group": 0.57,
+  "ms_default": 1.34,
   "default": "S8 w4"
  }
 }

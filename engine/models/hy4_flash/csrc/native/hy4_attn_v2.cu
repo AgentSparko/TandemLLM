@@ -543,6 +543,8 @@ __global__ void __launch_bounds__(512) hy4_vdense_xh_wn2_kernel(
         for (int j = 0; j < 4; ++j) {
             FragB f0, f1;
             if constexpr (KB == 35) dq8_frac35_fast(buf + j * TW, d35_i0, d35_i1, d35_i2, d35_o0, f0, f1);
+            else if constexpr (KB == 8) dq8_aligned_8bits(buf + j * TW, lane, f0, f1);
+            else if constexpr (KB == 6) dq8_aligned_6bits(buf + j * TW, lane, f0, f1);
             else dq_tile<KB>(buf + j * TW, lane * 8, f0, f1);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
@@ -643,6 +645,8 @@ __global__ void __launch_bounds__(256) hy4_vdense_xh_m1_kernel(
         for (int j = 0; j < 8; ++j) {
             FragB f0, f1;
             if constexpr (KB == 35) dq8_frac35_fast(buf + j * rg.TW, d35_i0, d35_i1, d35_i2, d35_o0, f0, f1);
+            else if constexpr (KB == 8) dq8_aligned_8bits(buf + j * rg.TW, lane, f0, f1);
+            else if constexpr (KB == 6) dq8_aligned_6bits(buf + j * rg.TW, lane, f0, f1);
             else dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
             mma(acc[j][0], a0, 0u, a2, 0u, f0.r[0], f0.r[1]);
             mma(acc[j][1], a0, 0u, a2, 0u, f1.r[0], f1.r[1]);
